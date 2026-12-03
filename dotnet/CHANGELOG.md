@@ -7,14 +7,8 @@ uses [Semantic Versioning](https://semver.org/) independently from the
 Python `agent-framework-mongodb` distribution (see
 [compatibility and migration](../docs/spec/compatibility-migration.md)).
 
-No version listed below has been published to NuGet.org, and no `dotnet-v*`
-git tag has been created. Publishing is gated on
-[ADR 0013](../docs/decisions/0013-establish-project-and-publishing-governance.md)
-(project and publishing governance), which remains `proposed`. See the
-[.NET packaging and release engineering guide](../docs/development/release/dotnet-packaging-release.md)
-for full detail.
-
-## [Unreleased]
+Releases are published by Evergreen when a `dotnet-v<version>` tag is pushed;
+see [evergreen/README.md](evergreen/README.md).
 
 ## [0.1.0-preview.1]
 
@@ -31,47 +25,69 @@ establish a public API compatibility baseline in the SemVer sense -- see
 - `MongoDBRAGProvider` (VectorAnn/ENN, FullText, HybridRrf), typed
   `MongoDBRAGFilter`, `MongoDBRAGContextProvider`, and
   `MongoDBRAGIndexManager` for read-only authoritative knowledge retrieval.
-- `MongoDBAgentSessionStore` -- a compatibility-blocked facade over
-  `AIAgent.SerializeSessionAsync`/`DeserializeSessionAsync` pending a public
-  upstream session-hosting persistence contract. See
+- `MongoDBAgentSessionStore` -- a facade over
+  `AIAgent.SerializeSessionAsync`/`DeserializeSessionAsync`; MAF 1.28 provides a
+  public `AgentSessionStore` and adopting it is tracked as R-045. See
   [Session Store](../dotnet/README.md#session-store).
 - `MongoDBCheckpointStore` -- a real `JsonCheckpointStore` implementation for
   resumable Agent Framework workflow checkpoint state and lineage.
+- `net11.0` and `net472` (.NET Framework 4.7.2 and later) targets.
 - Finalized NuGet package metadata: authors, license (MIT), project/
   repository URLs, tags, release notes, README embedding, symbol packages
-  (`.snupkg`), and SourceLink (`Microsoft.SourceLink.GitHub`).
-- Deterministic, reproducible package builds and an automated
-  package-content allowlist test guaranteeing no sample/test/internal
-  assembly ever leaks into the shipped package.
+  (`.snupkg`), and SourceLink (built into the .NET SDK).
+- Deterministic package builds.
 - A pre-1.0 Roslyn PublicAPI analyzer baseline
   (`PublicAPI.Shipped.txt`/`PublicAPI.Unshipped.txt`).
-- A clean, isolated NuGet consumer smoke test constructing every public
-  feature area from the packed `.nupkg`.
-- SHA-pinned CI workflows: `dotnet-quality.yml` (restore/format/build/test/
-  pack/package-smoke/sample builds), `dotnet-integration.yml` (credentialed
-  MongoDB integration test categories, gated, never on `pull_request`),
-  `dotnet-sbom-provenance.yml` (credential-free SPDX + CycloneDX SBOM,
-  checksum manifest; holds no elevated permissions and is safe against
-  untrusted fork pull requests), and `dotnet-release-attestation.yml`
-  (custom SLSA v1.0 provenance attestation binding the attested package to an
-  independently ancestry-validated commit SHA, triggered exclusively by
-  `workflow_run` reacting to `dotnet-sbom-provenance.yml` so its privileged
-  job graph is always sourced from the default branch; rebuilds and
-  re-verifies the package fresh from that validated commit before generating
-  and attesting the predicate; documented-but-disabled NuGet signing step).
+- Evergreen packaging and release (`dotnet/evergreen/`), modelled on
+  `mongo-mevd-provider`: Windows and Ubuntu test variants, an
+  Authenticode-signed (Garasign) package on every commit, and on a
+  `dotnet-v*` tag smoke tests against the packed package, NuGet push and
+  SSDLC reports. A minimal GitHub Actions pull-request build
+  (`dotnet-build.yml`), plus `dotnet-integration.yml` (weekly real-Atlas
+  integration tests), `dotnet-security.yml` and
+  `dotnet-agent-framework-compatibility.yml`.
+
+### Changed
+
+- Target frameworks are now `net11.0`, `net10.0`, `net8.0` and `net472`; the
+  `net9.0` target is dropped (.NET 9 is out of support). Apps on .NET 9 use
+  the `net8.0` build.
+- The assembly is now strong-named with the MongoDB C# driver's checked-in key
+  (`MongoDB.Driver.snk`), giving it public key token `94992a530f44e321` — the
+  same identity as `MongoDB.Driver`. The key must never change once published:
+  that changes the assembly identity and breaks compiled consumers.
+- Dependencies are now minimums with no upper bound: Microsoft Agent Framework
+  (`Microsoft.Agents.AI.Abstractions`, `Microsoft.Agents.AI.Workflows`) 1.28.0,
+  `Microsoft.Extensions.AI.Abstractions` 10.11.0,
+  `Microsoft.Extensions.Logging.Abstractions` 10.0.13 and `MongoDB.Driver`
+  3.14.1. Previously Agent Framework was capped below 1.17.0.
+- `MongoDBRAGContextProvider` supplies retrieved chunks as one `User` message
+  with a text part and a citation per chunk, instead of one `Tool` message per
+  chunk. `MongoDBChatHistoryProvider` stores only `External` request messages by
+  default, so injected context (RAG, Memory) is neither stored nor replayed; set
+  `StoreInputRequestMessageFilter` to store more.
+- `MongoDBChatHistoryProvider` stores each message as the serializer's exact JSON bytes (BSON Binary, schema version 3)
+  instead of a parsed BSON document, so numbers and text read back exactly (large `ulong` and `decimal` values used to
+  throw, and `1.50`, `-0.0` and `double.Epsilon` came back respelled). Schema version 2 documents are rejected when read:
+  clear the session with `ClearMessagesAsync`. Stop old writers before upgrading; a build that reads schema 2 cannot read
+  what this one wrote.
+
+### Removed
+
+- The runtime Agent Framework assembly-version check in
+  `MongoDBAgentSessionStore` and `MongoDBCheckpointStore` constructors; they no
+  longer throw `MongoDBConfigurationException` for Agent Framework 1.17 or later.
 
 ### Known limitations
 
-- Session Store cannot yet implement a real framework interface (no public
-  upstream contract exists); the package cannot claim a 1.0 release while
-  this remains true.
-- No owner-confirmed publishing identity, security contact, support
-  channel, or signing certificate exists yet (ADR 0013 `proposed`).
+- Session Store does not yet derive from MAF's public `AgentSessionStore`
+  (available since MAF 1.22.0 and shipped at the 1.28.0 floor); it remains a
+  facade over the public serialization surface, and adopting `AgentSessionStore`
+  is tracked as R-045.
 - Five sample scenarios from `docs/spec/samples.md`
   (`OnDemandRetrievalTool`, `WorkflowRetrieval`, `MemoryAndRAG`,
   `StructuredMetadataRetrieval`, standalone `MongoDBDocumentLoader`) are not
   yet implemented; see the
   [.NET samples inventory](../docs/development/release/dotnet-samples-inventory.md).
 
-[Unreleased]: https://github.com/mongo/ms-agent-framework-mongodb/compare/dotnet-v0.1.0-preview.1...HEAD
-[0.1.0-preview.1]: https://github.com/mongo/ms-agent-framework-mongodb/releases/tag/dotnet-v0.1.0-preview.1
+[0.1.0-preview.1]: https://github.com/mongodb/mongo-maf-provider/releases/tag/dotnet-v0.1.0-preview.1

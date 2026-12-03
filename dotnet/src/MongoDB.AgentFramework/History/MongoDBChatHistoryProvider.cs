@@ -5,7 +5,6 @@ using Microsoft.Extensions.Logging.Abstractions;
 using MongoDB.AgentFramework.Internal;
 using MongoDB.AgentFramework.Internal.Observability;
 using MongoDB.Bson;
-using MongoDB.Bson.IO;
 using MongoDB.Driver;
 using System.Security.Cryptography;
 using System.Text;
@@ -18,14 +17,22 @@ namespace MongoDB.AgentFramework;
 public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisposable
 {
     /// <summary>The stored MongoDB envelope schema version.</summary>
-    public const int SchemaVersion = 2;
+    public const int SchemaVersion = 3;
 
     /// <summary>The public Agent Framework JSON serialization version.</summary>
     public const int FrameworkSerializationVersion = 1;
 
     private const int RetryStateVersion = 2;
+
+    // Messages that AI context providers inject (RAG chunks, recalled memories) or that were replayed from history
+    // are not part of the conversation, so by default only the caller's own request messages are stored.
+    private static readonly Func<IEnumerable<ChatMessage>, IEnumerable<ChatMessage>> ExternalMessagesOnly =
+        static messages => messages.Where(
+            static message => message.GetAgentRequestMessageSourceType() == AgentRequestMessageSourceType.External);
+
     private static readonly IReadOnlyList<string> ProviderStateKeys =
         ["mongodb_history_pending_batches"];
+
     private readonly IMongoCollection<BsonDocument> _collection;
     private readonly MongoDBChatHistoryProviderOptions _options;
     private readonly OwnedResource<IMongoClient>? _client;
@@ -74,7 +81,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         ILogger<MongoDBChatHistoryProvider>? logger)
         : base(
             options.Value.ProvideOutputMessageFilter,
-            options.Value.StoreInputRequestMessageFilter,
+            options.Value.StoreInputRequestMessageFilter ?? ExternalMessagesOnly,
             options.Value.StoreInputResponseMessageFilter)
     {
         _options = options.Value;
@@ -936,16 +943,26 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             cancellationToken).ConfigureAwait(false);
     }
 
-    private static BsonDocument SerializeMessage(ChatMessage message)
+    private static BsonBinaryData SerializeMessage(ChatMessage message)
     {
+        if (message is null)
+        {
+            throw new MongoDBMappingException("A History batch cannot contain a null message.");
+        }
+
         try
         {
-            string json = JsonSerializer.Serialize(
+            // The framework serializer's exact UTF-8 bytes are stored verbatim as BSON Binary. Parsing them into a
+            // BsonDocument would retype JSON numbers by heuristic, which is lossy (large integers, trailing-zero
+            // decimals); MongoDBAgentSessionStore and MongoDBCheckpointStore store their payloads the same way.
+            byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(
                 message,
                 AgentAbstractionsJsonUtilities.DefaultOptions);
-            return BsonDocument.Parse(json);
+            return new BsonBinaryData(bytes, BsonBinarySubType.Binary);
         }
-        catch (Exception exception) when (exception is JsonException or FormatException)
+        catch (Exception exception) when (
+            exception is JsonException or FormatException or ArgumentException or InvalidCastException
+                or NotSupportedException or InvalidOperationException)
         {
             throw new MongoDBMappingException(
                 "Agent Framework ChatMessage could not be serialized losslessly.",
@@ -960,9 +977,10 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             schema.AsInt32 != SchemaVersion)
         {
             throw new MongoDBMappingException(
-                "Unsupported History schema version. Version 1 cannot be read because " +
-                "schema version 2 introduces a breaking authorization-scope boundary; " +
-                "run a supported migration before replay.");
+                "Unsupported History schema version: only version 3 can be read. Versions 1 and 2 cannot: " +
+                "version 2 introduced a breaking authorization-scope boundary and version 3 stores each message " +
+                "as exact JSON bytes. Clear the stored history (ClearMessagesAsync), or write a migration that " +
+                "deserializes and re-serializes each message with the framework serializer, before replay.");
         }
 
         if (!document.TryGetValue("framework_version", out BsonValue framework) ||
@@ -974,7 +992,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         }
 
         if (!document.TryGetValue("message", out BsonValue payload) ||
-            !payload.IsBsonDocument)
+            !payload.IsBsonBinaryData)
         {
             throw new MongoDBMappingException(
                 "Stored History message payload is invalid; migration is required.");
@@ -982,15 +1000,17 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
 
         try
         {
-            string json = payload.AsBsonDocument.ToJson(
-                new JsonWriterSettings { OutputMode = JsonOutputMode.RelaxedExtendedJson });
             return JsonSerializer.Deserialize<ChatMessage>(
-                    json,
+                    payload.AsBsonBinaryData.Bytes,
                     AgentAbstractionsJsonUtilities.DefaultOptions) ??
                 throw new JsonException("The framework serializer returned null.");
         }
-        catch (Exception exception) when (exception is JsonException or FormatException)
+        catch (Exception exception) when (
+            exception is JsonException or FormatException or ArgumentException or NotSupportedException
+                or InvalidOperationException)
         {
+            // Corrupt or foreign bytes can fail inside content constructors (UriFormatException,
+            // ArgumentNullException), not only in the reader.
             throw new MongoDBMappingException(
                 "Stored History payload is incompatible; run a supported migration.",
                 exception);
@@ -1006,7 +1026,8 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             { "scope", scope },
             {
                 "messages",
-                new BsonArray(messages.Select(static item => item.Payload))
+                new BsonArray(messages.Select(
+                    static item => (BsonValue)Convert.ToBase64String(item.Payload.Bytes)))
             },
         };
         return Hash(value.ToJson());
@@ -1395,7 +1416,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
 
     private sealed record PreparedMessage(
         ChatMessage Message,
-        BsonDocument Payload,
+        BsonBinaryData Payload,
         int Ordinal,
         bool HasFrameworkId);
 
