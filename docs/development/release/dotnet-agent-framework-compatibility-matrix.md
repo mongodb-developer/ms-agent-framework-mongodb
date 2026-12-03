@@ -1,5 +1,10 @@
 # .NET Agent Framework compatibility matrix
 
+> **Partly superseded (2026-12-02):** the compatibility range and the packaging workflows and scripts this page
+> describes changed. Floors are minimum-only on 1.28.0 and the weekly run floats the latest of every runtime
+> dependency (L-021, L-023, L-024 in the [decision log](../../worklog.md)); CI and release moved to Evergreen (L-020).
+> Kept as background.
+
 This document supplements [dotnet-packaging-release.md](dotnet-packaging-release.md)
 and is governed by the same specifications:
 [packages.md](../../spec/packages.md),
@@ -77,7 +82,7 @@ matrix locally:
 pwsh dotnet/scripts/verify-agent-framework-compatibility.ps1 -Configuration Release
 ```
 
-`-Configuration` defaults to `Release` (matching `verify-package.ps1` and
+`-Configuration` defaults to `Release` (matching
 every `dotnet test`/`dotnet build` invocation in CI), so it can be omitted
 locally, but CI passes it explicitly so the exact documented invocation is
 what actually runs.
@@ -135,18 +140,22 @@ counts, not console-output heuristics.
 
 ## CI: `dotnet-agent-framework-compat`
 
-`.github/workflows/dotnet-quality.yml` first resolves the oldest and newest
+> **2026-12-02:** this pull-request job was part of `dotnet-quality.yml`, which
+> was removed when .NET CI moved to Evergreen (L-020 in the
+> [decision log](../../worklog.md)). The scheduled/manual
+> `dotnet-agent-framework-compatibility.yml` workflow below remains.
+
+`.github/workflows/dotnet-quality.yml` first resolved the oldest and newest
 common listed stable versions from the official NuGet V3 registration APIs that
-still satisfy the package's declared `[1.13.0,1.17.0)` support range, then
-runs a `dotnet-agent-framework-compat` matrix invoking the same
+still satisfied the package's then-declared `[1.13.0,1.17.0)` support range,
+then ran a `dotnet-agent-framework-compat` matrix invoking the same
 `verify-agent-framework-compatibility.ps1` script with
-`-Configuration Release -Versions "<exact version>"`. It is a separate job
-(not an extra `dotnet-quality` matrix dimension) because it re-restores/
-re-builds against a genuinely different dependency version per entry, rather
-than exercising the `dotnet-quality` job's own OS/tooling variance. It
-requires no secrets and runs on every pull request, including from forks. This
-verifies the declared support bounds and does not silently widen
-`[1.13.0,1.17.0)`.
+`-Configuration Release -Versions "<exact version>"`. It was a separate job
+(not an extra `dotnet-quality` matrix dimension) because it re-restored and
+re-built against a genuinely different dependency version per entry. It needed
+no secrets and ran on every pull request, including from forks. The range it
+checked no longer exists: dependencies are minimum-only (L-021, L-023), and the
+weekly workflow tests the latest stable and preview Agent Framework.
 
 The manual/scheduled `dotnet-agent-framework-compatibility.yml` workflow tests
 latest stable, latest preview if one exists, and an optional exact common
