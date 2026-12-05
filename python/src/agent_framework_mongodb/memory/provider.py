@@ -9,7 +9,7 @@ import logging
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from typing import Any, ClassVar, cast
 
@@ -223,7 +223,7 @@ class MongoDBMemoryContextProvider(ContextProvider):
                 ),
                 timeout=self.retrieval_timeout,
             )
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise MongoDBTimeoutError("MongoDB Memory retrieval deadline exceeded.") from exc
 
     async def _search(
@@ -291,7 +291,7 @@ class MongoDBMemoryContextProvider(ContextProvider):
                 self._store(messages, session_id=session_id, state=state),
                 timeout=self.persistence_timeout,
             )
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise MongoDBTimeoutError("MongoDB Memory persistence deadline exceeded.") from exc
 
     async def _store(
@@ -312,7 +312,7 @@ class MongoDBMemoryContextProvider(ContextProvider):
             return 0
         scope = self._scope_filter(session_id=session_id)
         vectors = await self._embed([message.text for message in eligible])
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         retry_state = state if state is not None else self._direct_retry_state
         batch_fingerprint = _batch_fingerprint(eligible, scope=scope)
         legacy_batch_fingerprint = _legacy_batch_fingerprint(eligible, scope=scope)
@@ -467,16 +467,25 @@ class MongoDBMemoryContextProvider(ContextProvider):
             raise
         except (MongoDBTransientRetrievalError, MongoDBTimeoutError):
             return
-        if messages:
-            context.extend_instructions(self.source_id, self.context_prompt)
-            origins = [
-                origin
-                for origin in (
-                    message.additional_properties.get("_memory_session_id") for message in messages
-                )
-                if isinstance(origin, str)
-            ]
-            context.extend_messages(self, messages, origin_session_ids=origins or None)
+        if not messages:
+            return
+        records = [
+            {
+                "source_session": message.additional_properties.get("_memory_session_id"),
+                "stored_at": message.additional_properties.get("_memory_stored_at"),
+                "original_role": message.role,
+                "quoted_text": message.text,
+            }
+            for message in messages
+        ]
+        origins = [
+            origin for record in records if isinstance(origin := record["source_session"], str)
+        ]
+        prompt = self.context_prompt
+        if prompt != self.DEFAULT_CONTEXT_PROMPT:
+            prompt = f"{prompt}\n{self.DEFAULT_CONTEXT_PROMPT}"
+        quoted_context = Message("user", [f"{prompt}\n{json.dumps(records)}"])
+        context.extend_messages(self, [quoted_context], origin_session_ids=origins or None)
 
     async def after_run(
         self,
@@ -562,10 +571,13 @@ class MongoDBMemoryContextProvider(ContextProvider):
             "expires_at": 1,
         }
         try:
-            find_cursor = self.collection.find(query, projection)
-            documents = (
-                await find_cursor.sort("_id", ASCENDING).limit(size + 1).to_list(length=size + 1)
+            find_cursor = self.collection.find(
+                query,
+                projection,
+                sort=[("_id", ASCENDING)],
+                limit=size + 1,
             )
+            documents = await find_cursor.to_list(length=size + 1)
         except asyncio.CancelledError:
             raise
         except PyMongoError as exc:
@@ -1030,6 +1042,11 @@ def _message_from_document(document: Mapping[str, Any]) -> Message:
     session_id = document.get("session_id")
     if isinstance(session_id, str):
         properties["_memory_session_id"] = session_id
+    created_at = document.get("created_at")
+    if isinstance(created_at, datetime):
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        properties["_memory_stored_at"] = created_at.astimezone(timezone.utc).isoformat()
     return Message(
         role,
         [content],
