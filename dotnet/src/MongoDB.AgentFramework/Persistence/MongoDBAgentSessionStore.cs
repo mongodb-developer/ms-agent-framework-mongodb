@@ -814,7 +814,9 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
             {
                 try
                 {
-                    FilterDefinition<BsonDocument> filter = ScopeFilter(IsolationScope()) & NotExpiredFilter();
+                    // session_scope_lookup is keyed by scope_discriminator + session_id. A list that
+                    // filters only the dimension fields cannot use that index and falls back to COLLSCAN.
+                    FilterDefinition<BsonDocument> filter = ScopeFilter(ListScope()) & NotExpiredFilter();
                     if (!string.IsNullOrEmpty(continuationToken))
                     {
                         filter &= Builders<BsonDocument>.Filter.Gt("session_id", continuationToken);
@@ -1050,7 +1052,21 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
         };
     }
 
+    private BsonDocument ListScope()
+    {
+        BsonDocument dimensions = IsolationScope();
+        dimensions.Add(
+            "scope_discriminator",
+            CanonicalScopeDiscriminator(
+                _options.TenantId,
+                _options.ApplicationId,
+                _options.AgentId,
+                _options.UserId));
+        return dimensions;
+    }
+
     private static FilterDefinition<BsonDocument> ScopeFilter(BsonDocument dimensions) =>
+        Builders<BsonDocument>.Filter.Eq("scope_discriminator", dimensions["scope_discriminator"]) &
         Builders<BsonDocument>.Filter.Eq("tenant_id", dimensions["tenant_id"]) &
         Builders<BsonDocument>.Filter.Eq("application_id", dimensions["application_id"]) &
         Builders<BsonDocument>.Filter.Eq("agent_id", dimensions["agent_id"]) &

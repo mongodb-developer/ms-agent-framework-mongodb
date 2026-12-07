@@ -1,6 +1,8 @@
 using Microsoft.Extensions.AI;
 using Microsoft.Agents.AI;
 using MongoDB.Bson;
+using MongoDB.Bson.Serialization;
+using MongoDB.Bson.Serialization.Serializers;
 using MongoDB.Driver;
 using MongoDB.Driver.Core.Clusters;
 using MongoDB.Driver.Core.Connections;
@@ -626,6 +628,15 @@ public sealed class MongoDBChatHistoryBehaviorTests
         Assert.True(state.CreatedIndexes[0].Options.Unique);
         Assert.Equal(TimeSpan.Zero, state.CreatedIndexes[2].Options.ExpireAfter);
         await provider.ValidateIndexesAsync();
+        Assert.All(state.CreatedIndexes, index =>
+        {
+            BsonDocument partial = index.Options.PartialFilterExpression!.Render(
+                new RenderArgs<BsonDocument>(
+                    BsonDocumentSerializer.Instance,
+                    BsonSerializer.SerializerRegistry));
+            Assert.Equal("message", partial["_kind"].AsString);
+            Assert.False(partial.Contains("scope_discriminator"));
+        });
     }
 
     [Fact]

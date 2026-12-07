@@ -214,7 +214,11 @@ Representative document:
 `session_scope_lookup` index on `scope_discriminator` + `session_id`, and a
 partial-filtered `session_expiration_ttl` TTL index on `expires_at`
 (`expireAfter = TimeSpan.Zero`, filtered to documents where `expires_at` is a
-BSON date so undated sessions never expire). `ValidateIndexesAsync` checks
+BSON date so undated sessions never expire). List and identity queries include
+`scope_discriminator` so `session_scope_lookup` is eligible. The TTL `$type: "date"`
+predicate is for the TTL monitor only; list uses the lookup index and applies
+the not-expired predicate as a residual filter. `session_scope_lookup` does not
+need to be dropped when upgrading for that query alignment. `ValidateIndexesAsync` checks
 exact key order, unique flags, partial filters, and TTL expiry without
 mutating MongoDB. Runtime privileges are find, insert, update, and scoped
 delete; provisioning additionally needs index-management privileges.

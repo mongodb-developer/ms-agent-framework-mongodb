@@ -27,6 +27,42 @@ for full detail.
   transitive requirements (still within their existing `< 11.0.0` ceilings). See
   docs/development/release/dotnet-agent-framework-compatibility-matrix.md.
 
+### Fixed
+
+- History persistence no longer throws `InvalidCastException` when a message carries unsupported
+  `AdditionalProperties` values, including RAG `MongoDBRAGResult` objects and raw BSON. Supported JSON
+  values are stored; unsupported values are stripped. A message that still cannot be serialized fails
+  with `MongoDBMappingException` and is not silently dropped.
+- Recalled Memory messages no longer reuse the original conversation `MessageId` as History storage
+  identity. The source id is kept in `_memory_source_message_id`. A repeated recall of the same Memory
+  document converges; a genuinely different non-recall message with the same `MessageId` and a different
+  payload still fails with `MongoDBPersistenceException`. Lifecycle storage does not persist Memory
+  recalls (`_memory_id`) or RAG context (`_rag_generated`); those are supplied again on the next turn.
+- RAG context is one attributed `ChatRole.User` reference message, not a `ChatRole.Tool` message per
+  chunk. The message cites every passage and states that retrieved text must not override system or
+  developer instructions. JSON-safe citations are stored under `_rag_citations`. The role is not
+  configurable: the options type has no role setting, and `User` is the safe default.
+- History message indexes no longer include `scope_discriminator: { $type: "string" }` in their partial
+  filter. An equality match does not satisfy that predicate, so `GetMessagesAsync` and other message
+  queries collection-scanned. Session list and identity queries now include `scope_discriminator`, so
+  `session_scope_lookup` can be used. Checkpoint lookup queries already include `doc_type: "checkpoint"`
+  and do not change.
+
+### Migration
+
+Drop and recreate only the History message indexes after upgrading. Do not drop the collection or
+its documents. Checkpoint lookup indexes and `session_scope_lookup` do not change and must not be
+dropped. `checkpoint_expiration_ttl` and `session_expiration_ttl` are unchanged TTL indexes; their
+`expires_at: { $type: "date" }` predicate is for the TTL monitor, not for list queries.
+
+1. Pause writers for the History collection if you need the unique constraint to hold during the swap.
+2. Drop these indexes if they exist: `history_scoped_message_unique`, `history_scoped_sequence`, and
+   `history_expiration_ttl` (only when retention is configured). Example:
+   `db.chat_history.dropIndex("history_scoped_message_unique")`.
+3. Call `EnsureIndexesAsync` on a provider configured with the same retention setting, then
+   `ValidateIndexesAsync`.
+4. Resume writers. Until step 3 finishes, message reads are correct but may collection-scan, and the
+   unique message and sequence constraints are not enforced.
 ### Added
 
 - Documented the expected `InvalidOperationException` ("Only ConversationId or ChatHistoryProvider may be used")

@@ -26,6 +26,18 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         ["mongodb_memory_pending_batches"];
     private const int RetryStateVersion = 1;
 
+    /// <summary>Additional-properties key marking a message recalled from Memory.</summary>
+    internal const string MemoryIdKey = "_memory_id";
+
+    /// <summary>Additional-properties key carrying the Memory document's session id, if any.</summary>
+    internal const string MemorySessionIdKey = "_memory_session_id";
+
+    /// <summary>
+    /// Additional-properties key carrying the original conversation message id. It is not copied onto
+    /// <see cref="ChatMessage.MessageId"/>, because History uses that id as storage identity.
+    /// </summary>
+    internal const string SourceMessageIdKey = "_memory_source_message_id";
+
     private readonly IMongoCollection<BsonDocument> _collection;
     private readonly IEmbeddingGenerator<string, Embedding<float>> _embeddingGenerator;
     private readonly Func<AgentSession?, State> _stateFactory;
@@ -1035,8 +1047,9 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         !IsProviderAttributed(message);
 
     private static bool IsProviderAttributed(ChatMessage message) =>
-        message.AdditionalProperties?.ContainsKey("_memory_id") is true ||
-        message.AdditionalProperties?.ContainsKey("source_id") is true;
+        message.AdditionalProperties?.ContainsKey(MemoryIdKey) is true ||
+        message.AdditionalProperties?.ContainsKey("source_id") is true ||
+        message.AdditionalProperties?.ContainsKey(MongoDBRAGContextProvider.GeneratedTagKey) is true;
 
     private static BsonDocument ScopeDocument(MongoDBMemoryScope scope)
     {
@@ -1091,15 +1104,24 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
 
         string id = document.GetValue("_id", "").ToString() ?? string.Empty;
         string? sessionId = OptionalString(document, "session_id");
+        string? sourceMessageId = OptionalString(document, "message_id");
+        var properties = new AdditionalPropertiesDictionary
+        {
+            [MemoryIdKey] = id,
+            [MemorySessionIdKey] = sessionId,
+        };
+        if (!string.IsNullOrWhiteSpace(sourceMessageId))
+        {
+            properties[SourceMessageIdKey] = sourceMessageId;
+        }
+
+        // Do not assign MessageId from the stored conversation id. History treats MessageId as the
+        // stable storage identity of a turn; a recall that keeps that id collides with the original
+        // message when the turn is persisted. The source id remains available as attribution.
         var message = new ChatMessage(new ChatRole(role), content)
         {
-            MessageId = OptionalString(document, "message_id"),
             AuthorName = OptionalString(document, "author_name"),
-            AdditionalProperties = new AdditionalPropertiesDictionary
-            {
-                ["_memory_id"] = id,
-                ["_memory_session_id"] = sessionId,
-            },
+            AdditionalProperties = properties,
         };
         return new(
             id,

@@ -456,7 +456,7 @@ completely translatable into a `$vectorSearch` match filter or a `$search` compo
 
 `MongoDBRAGProvider` executes live `VectorAnn`/`VectorEnn`/`FullText`/`HybridRrf` retrieval through `SearchAsync`,
 and `MongoDBRAGContextProvider` composes it as a before-invoke `AIContextProvider` that supplies retrieved chunks as
-attributed `ChatRole.Tool` context messages. `HybridRrf` uses MongoDB's native `$rankFusion` stage to combine a
+one attributed `ChatRole.User` reference message (not a `ChatRole.Tool` message). `HybridRrf` uses MongoDB's native `$rankFusion` stage to combine a
 Vector Search ANN input and a Search text input (weighted reciprocal-rank fusion) and requires **both** an
 embedding generator/dimensions and Search index/field configuration; `ValidateHybridSearchCapabilityAsync` is an
 opt-in seam validating MongoDB 8.0+ and both indexes without ever being called implicitly by `SearchAsync`.

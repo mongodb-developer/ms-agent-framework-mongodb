@@ -1282,8 +1282,9 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
     private MongoDBRAGResult MapResult(BsonDocument document)
     {
         double score = MapScore(document);
-        // Strip the internal reserved alias from a copy of the document before it becomes the public RawDocument;
-        // MongoDBRAGResult deep-clones its input, so mutating this instance here does not affect the cursor.
+        // Strip reserved aliases from a copy. Mutating the cursor document would remove _ragScore from a
+        // document the caller or a test double still holds, and the next read would fail mapping.
+        document = (BsonDocument)document.DeepClone();
         document.Remove(FieldPath.ReservedScoreAlias);
         // The Hybrid rerank pipeline's transient preservation alias must never leak into RawDocument either.
         document.Remove(FieldPath.ReservedRetrievalScoreAlias);
