@@ -46,6 +46,16 @@ match a tenant-scoped document or a legacy document that omitted dimensions.
 `AgentAbstractionsJsonUtilities.DefaultOptions`, the public Agent Framework JSON
 configuration for `ChatMessage` polymorphism and additional properties. BSON is
 only the envelope representation; no text flattening or Memory document is used.
+Before serialization, History copies the message and drops `AdditionalProperties`
+values that are not JSON-safe (provider result objects, raw BSON, and other
+arbitrary CLR objects). Supported scalars, `JsonElement` values, and nested
+dictionaries or lists of those values are kept. A payload that still cannot be
+serialized raises `MongoDBMappingException` and the turn is not stored.
+Lifecycle storage also skips messages tagged `_memory_id` or `_rag_generated`:
+those are injected context, not conversation turns. Direct `SaveMessagesAsync`
+still stores a recalled Memory message, but under `memory-recall:{memoryId}`
+rather than the original `MessageId`, so it does not collide with the stored
+turn. A non-recall duplicate whose payload differs still fails.
 Unknown envelope or framework versions raise `MongoDBMappingException` with
 migration guidance. Schema version 2 is a breaking authorization-boundary change;
 version 1 data must be migrated rather than replayed in place.
@@ -95,7 +105,15 @@ Representative message:
 `EnsureIndexesAsync` explicitly creates regular indexes only: unique
 `scope_discriminator`/session/stable-message identity, unique
 `scope_discriminator`/session/sequence, and (when retention is configured) an
-`expires_at` TTL index. Every index has the canonical message partial filter.
+`expires_at` TTL index. Every index has the message partial filter
+`{ _kind: "message" }`. It does not require `scope_discriminator` to be a
+string. MongoDB will not use a partial index whose `$type` predicate is missing
+from the query, and an equality match does not imply `$type`. Existing
+deployments that created these indexes with the previous
+`scope_discriminator: { $type: "string" }` predicate must drop and recreate
+`history_scoped_message_unique`, `history_scoped_sequence`, and, when present,
+`history_expiration_ttl`. Do not drop the collection. See the .NET changelog
+for the operational steps.
 `ValidateIndexesAsync` checks exact key order, unique flags, partial filters, and
 TTL expiry. It is read-only. Runtime privileges
 are find, insert, allocator update, and scoped delete; provisioning additionally

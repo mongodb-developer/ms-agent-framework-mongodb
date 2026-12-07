@@ -91,7 +91,9 @@ explicit migration guidance rather than being discarded.
 MongoDB Vector Search. ANN uses `numCandidates`; ENN uses `exact: true`.
 Application, agent, user, and session authorization fields are in
 `$vectorSearch.filter`, before candidate and result limiting. Results preserve
-the role, message identity, author, score, and origin session. The implementation
+the role, author, score, and origin session. The stored `message_id` is returned
+as `_memory_source_message_id`, not as `ChatMessage.MessageId`, so History does
+not treat a recall as the original turn. The implementation
 does not claim Python/.NET physical collection interoperability.
 
 The restored `AIContextProvider.InvokingAsync` lifecycle combines current input

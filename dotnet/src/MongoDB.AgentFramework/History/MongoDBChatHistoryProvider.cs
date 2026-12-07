@@ -414,10 +414,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
                         StringComparer.Ordinal);
                     foreach (PreparedMessage item in prepared)
                     {
-                        string stableMessageId = item.HasFrameworkId
-                            ? item.Message.MessageId!
-                            : retryAttempt.Attempt.Ids![item.Ordinal.ToString(
-                                System.Globalization.CultureInfo.InvariantCulture)];
+                        string stableMessageId = ResolveStableMessageId(item, retryAttempt);
                         string documentId = ScopedId(scope, stableMessageId);
                         var candidate = new BsonDocument
                         {
@@ -633,11 +630,11 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             { "scope_discriminator", 1 },
             { "session_id", 1 },
         };
-        var partial = new BsonDocument
-        {
-            { "_kind", "message" },
-            { "scope_discriminator", new BsonDocument("$type", "string") },
-        };
+        // Equality on scope_discriminator does not satisfy a partial-index $type predicate, so the
+        // query planner will not use an index that requires scope_discriminator: { $type: "string" }.
+        // Every message written by this provider already stores a string discriminator, and every
+        // message query includes _kind: "message". Keep the partial filter to that predicate only.
+        BsonDocument partial = MessagePartialFilter();
         var models = new List<CreateIndexModel<BsonDocument>>
         {
             new(
@@ -715,11 +712,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             }
 
             string[] scopeKeys = ["scope_discriminator", "session_id"];
-            var partial = new BsonDocument
-            {
-                { "_kind", "message" },
-                { "scope_discriminator", new BsonDocument("$type", "string") },
-            };
+            BsonDocument partial = MessagePartialFilter();
             ValidateIndex(
                 indexes,
                 "history_scoped_message_unique",
@@ -776,9 +769,15 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         InvokedContext context,
         CancellationToken cancellationToken)
     {
+        // Memory recalls and RAG context are regenerated on the next turn. Persisting them as conversation
+        // turns replays untrusted retrieved text and, for Memory, collides with the original MessageId.
+        // The user and assistant turn is still stored. Direct SaveMessagesAsync is unchanged.
+        IEnumerable<ChatMessage> messages = context.RequestMessages
+            .Concat(context.ResponseMessages ?? [])
+            .Where(static message => !IsProviderInjectedContext(message));
         await SaveMessagesCoreAsync(
             _options.SessionId,
-            context.RequestMessages.Concat(context.ResponseMessages ?? []),
+            messages,
             context.Session?.StateBag,
             cancellationToken).ConfigureAwait(false);
     }
@@ -940,17 +939,25 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
     {
         try
         {
-            string json = JsonSerializer.Serialize(
-                message,
-                AgentAbstractionsJsonUtilities.DefaultOptions);
-            return BsonDocument.Parse(json);
+            return SerializePayload(MessageForPersistence(message));
         }
-        catch (Exception exception) when (exception is JsonException or FormatException)
+        catch (Exception exception) when (exception is not OperationCanceledException)
         {
             throw new MongoDBMappingException(
-                "Agent Framework ChatMessage could not be serialized losslessly.",
+                "Agent Framework ChatMessage could not be serialized for History. " +
+                "Supported AdditionalProperties were kept and unsupported values, including raw MongoDB " +
+                "documents and provider result objects, were removed. The remaining message is still not " +
+                "serializable, so this turn was not stored. Remove non-JSON content and retry the turn.",
                 exception);
         }
+    }
+
+    private static BsonDocument SerializePayload(ChatMessage message)
+    {
+        string json = JsonSerializer.Serialize(
+            message,
+            AgentAbstractionsJsonUtilities.DefaultOptions);
+        return BsonDocument.Parse(json);
     }
 
     private static ChatMessage DeserializeMessage(BsonDocument document)
@@ -1391,6 +1398,222 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
             timeout,
             timeoutMessage,
             cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Partial filter shared by History message indexes. It intentionally does not require
+    /// <c>scope_discriminator</c> to be a string: MongoDB will not select a partial index whose
+    /// <c>$type</c> predicate is absent from the query, and an equality match does not imply
+    /// <c>$type</c>. Message queries already equality-match <c>_kind</c>.
+    /// </summary>
+    private static BsonDocument MessagePartialFilter() =>
+        new()
+        {
+            { "_kind", "message" },
+        };
+
+    private static string ResolveStableMessageId(PreparedMessage item, RetryAttempt retryAttempt)
+    {
+        if (TryGetMemoryRecallIdentity(item.Message, out string? recallIdentity))
+        {
+            return recallIdentity;
+        }
+
+        if (item.HasFrameworkId)
+        {
+            return item.Message.MessageId!;
+        }
+
+        return retryAttempt.Attempt.Ids![item.Ordinal.ToString(
+            System.Globalization.CultureInfo.InvariantCulture)];
+    }
+
+    /// <summary>
+    /// A recalled Memory message may still carry the original conversation <see cref="ChatMessage.MessageId"/>.
+    /// That id already identifies the stored turn. Key the recall by the Memory document id instead, so a
+    /// repeated recall converges and a genuinely different non-recall message with the same
+    /// <see cref="ChatMessage.MessageId"/> still fails duplicate validation.
+    /// </summary>
+    private static bool TryGetMemoryRecallIdentity(ChatMessage message, out string identity)
+    {
+        identity = string.Empty;
+        if (message.AdditionalProperties?.TryGetValue(
+                MongoDBMemoryProvider.MemoryIdKey,
+                out object? value) != true ||
+            value is not string memoryId ||
+            string.IsNullOrWhiteSpace(memoryId))
+        {
+            return false;
+        }
+
+        identity = "memory-recall:" + memoryId.Trim();
+        return true;
+    }
+
+    private static bool IsProviderInjectedContext(ChatMessage message) =>
+        message.AdditionalProperties?.ContainsKey(MongoDBRAGContextProvider.GeneratedTagKey) is true ||
+        message.AdditionalProperties?.ContainsKey(MongoDBMemoryProvider.MemoryIdKey) is true;
+
+    private static ChatMessage MessageForPersistence(ChatMessage message)
+    {
+        bool propertiesUnsupported = HasUnsupportedProperties(message.AdditionalProperties);
+        bool contentsNeedCopy = message.Contents.Any(ContentNeedsPersistenceCopy);
+        if (!propertiesUnsupported && !contentsNeedCopy)
+        {
+            return message;
+        }
+
+        IList<AIContent> contents = contentsNeedCopy
+            ? message.Contents.Select(CopyContentForPersistence).ToList()
+            : message.Contents;
+        return new ChatMessage(message.Role, contents)
+        {
+            AuthorName = message.AuthorName,
+            MessageId = message.MessageId,
+            AdditionalProperties = propertiesUnsupported
+                ? CopySupportedProperties(message.AdditionalProperties)
+                : message.AdditionalProperties,
+        };
+    }
+
+    private static bool ContentNeedsPersistenceCopy(AIContent content) =>
+        HasUnsupportedProperties(content.AdditionalProperties) ||
+        content.Annotations?.Any(static annotation =>
+            annotation.RawRepresentation is not null ||
+            HasUnsupportedProperties(annotation.AdditionalProperties)) is true;
+
+    private static AIContent CopyContentForPersistence(AIContent content)
+    {
+        if (content is not TextContent text)
+        {
+            return content;
+        }
+
+        return new TextContent(text.Text)
+        {
+            AdditionalProperties = CopySupportedProperties(text.AdditionalProperties),
+            Annotations = text.Annotations?.Select(CopyAnnotationForPersistence).ToList(),
+        };
+    }
+
+    private static AIAnnotation CopyAnnotationForPersistence(AIAnnotation annotation)
+    {
+        if (annotation is not CitationAnnotation citation)
+        {
+            return annotation;
+        }
+
+        return new CitationAnnotation
+        {
+            Title = citation.Title,
+            Url = citation.Url,
+            FileId = citation.FileId,
+            ToolName = citation.ToolName,
+            Snippet = citation.Snippet,
+            AnnotatedRegions = citation.AnnotatedRegions,
+            AdditionalProperties = CopySupportedProperties(citation.AdditionalProperties),
+        };
+    }
+
+    private static bool HasUnsupportedProperties(AdditionalPropertiesDictionary? properties)
+    {
+        if (properties is null)
+        {
+            return false;
+        }
+
+        foreach (KeyValuePair<string, object?> pair in properties)
+        {
+            if (!IsSupportedPropertyValue(pair.Value))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsSupportedPropertyValue(object? value) =>
+        value switch
+        {
+            null or string or bool or byte or sbyte or short or ushort or int or uint or long
+                or ulong or float or double or decimal or JsonElement or DateTime or DateTimeOffset
+                or Guid or Uri => true,
+            AdditionalPropertiesDictionary nested => !HasUnsupportedProperties(nested),
+            IDictionary<string, object?> dictionary => dictionary.Values.All(IsSupportedPropertyValue),
+            System.Collections.IEnumerable enumerable when value is not string =>
+                enumerable.Cast<object?>().All(IsSupportedPropertyValue),
+            _ => false,
+        };
+
+    private static AdditionalPropertiesDictionary? CopySupportedProperties(
+        AdditionalPropertiesDictionary? properties)
+    {
+        if (properties is null)
+        {
+            return null;
+        }
+
+        var copy = new AdditionalPropertiesDictionary();
+        foreach (KeyValuePair<string, object?> pair in properties)
+        {
+            if (TryCopySupportedValue(pair.Value, out object? copied))
+            {
+                copy[pair.Key] = copied;
+            }
+        }
+
+        return copy.Count == 0 ? null : copy;
+    }
+
+    private static bool TryCopySupportedValue(object? value, out object? copied)
+    {
+        switch (value)
+        {
+            case null:
+            case string:
+            case bool:
+            case byte or sbyte or short or ushort or int or uint or long or ulong:
+            case float or double or decimal:
+            case JsonElement:
+            case DateTime or DateTimeOffset:
+            case Guid or Uri:
+                copied = value;
+                return true;
+            case AdditionalPropertiesDictionary nested:
+                copied = CopySupportedProperties(nested);
+                return copied is not null;
+            case IDictionary<string, object?> dictionary:
+                var dictionaryCopy = new Dictionary<string, object?>();
+                foreach (KeyValuePair<string, object?> pair in dictionary)
+                {
+                    if (TryCopySupportedValue(pair.Value, out object? inner))
+                    {
+                        dictionaryCopy[pair.Key] = inner;
+                    }
+                }
+
+                copied = dictionaryCopy;
+                return true;
+            case System.Collections.IEnumerable enumerable when value is not string:
+                var list = new List<object?>();
+                foreach (object? item in enumerable)
+                {
+                    if (!TryCopySupportedValue(item, out object? inner))
+                    {
+                        copied = null;
+                        return false;
+                    }
+
+                    list.Add(inner);
+                }
+
+                copied = list;
+                return true;
+            default:
+                copied = null;
+                return false;
+        }
     }
 
     private sealed record PreparedMessage(

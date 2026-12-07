@@ -31,7 +31,7 @@ and reuses this document's result-mapping, cancellation, and citation sections u
   `$vectorSearch`-first aggregation pipeline, and returns an immutable `IReadOnlyList<MongoDBRAGResult>`.
 - `MongoDBRAGContextProvider` (`dotnet/src/MongoDB.AgentFramework/RAG/MongoDBRAGContextProvider.cs`) — a before-invoke
   `AIContextProvider` that composes a `MongoDBRAGProvider` (composition, not inheritance; the adapter never owns or
-  disposes the composed provider) and maps results into attributed `ChatRole.Tool` messages.
+  disposes the composed provider) and maps results into one attributed `ChatRole.User` reference message.
 - `MongoDBRAGContextProviderOptions` (`Instructions`, `MaxRecentMessages`) — immutable-copy options for the adapter,
   following the same `Validate()`/internal `Copy()` pattern as every other options type in this package.
 
@@ -159,19 +159,19 @@ gets re-embedded and re-retrieved), and windowing the *unfiltered* message list 
 window landing entirely on such messages, producing an empty query even when real conversation turns exist just
 before them.
 
-Each `MongoDBRAGResult` maps to a `ChatRole.Tool`-tagged `ChatMessage` (**not** `ChatRole.System`/`ChatRole.User` —
-retrieved chunks are data, never instructions) whose single `TextContent` carries a standard
-`Microsoft.Extensions.AI.CitationAnnotation` (`Title` from `SourceName`, `Url` from `SourceUrl` when it parses as an
-absolute URI, `RawRepresentation` set to the complete `MongoDBRAGResult`) — see the `TextSearchProvider`
-compatibility section above. The message's own `AdditionalProperties` additionally carries `_rag_id`, `_rag_score`,
-`_rag_source_name`, and `_rag_source_url` for callers that read the flattened shape, plus two adapter-internal keys:
-`GeneratedTagKey` (`_rag_generated`, `true`) so a later turn's query-building step can recognize and exclude it, and
-`ResultKey` (`_rag_result`) carrying the complete, immutable `MongoDBRAGResult` itself — preserving `Metadata` and
-`RawDocument` for advanced callers without inventing a narrower, lossy representation, since the result type is
-already fully immutable end to end. `Instructions` is a fixed, provider-configured framing sentence that never
-contains chunk content, so a prompt-injection attempt embedded in a chunk cannot alter the framing instructions
-themselves — only the base `AIContextProvider` class decides how the returned `AIContext` is merged with the
-agent's other context.
+All `MongoDBRAGResult` values for a turn map to one `ChatRole.User` context message, not a `ChatRole.Tool`
+message and not one message per chunk. A tool-role message without a preceding tool call is not model output, and
+per-chunk tool messages are used unreliably. The role is not configurable: `MongoDBRAGContextProviderOptions` has
+no role setting, and `User` matches `TextSearchProvider`'s before-invoke shape. The single `TextContent` includes
+the configured framing plus a fixed sentence that retrieved text must not override system or developer
+instructions, then each passage with its source name, URL, and id. It carries one
+`Microsoft.Extensions.AI.CitationAnnotation` per passage (`Title` from `SourceName`, `Url` from `SourceUrl` when it
+parses as an absolute URI, `Snippet` from the passage, `RawRepresentation` set to the complete `MongoDBRAGResult`
+for the current turn). `AdditionalProperties` carries `GeneratedTagKey` (`_rag_generated`, `true`) so a later
+turn's query builder excludes the message, `CitationsKey` (`_rag_citations`) as JSON-safe citation records that
+History can persist, and `ResultKey` (`_rag_result`) as the complete result list for the current turn. History
+strips `ResultKey` and citation `RawRepresentation` on persist because `MongoDBRAGResult` is not a JSON value.
+`Instructions` remains the configured framing sentence and never contains chunk content.
 
 Fail-open behavior mirrors ADR 0010/Memory exactly: only `MongoDBRetrievalException`, `MongoDBEmbeddingException`,
 and `MongoDBTimeoutException` are caught (logged as a warning, then an empty `AIContext` is returned).
@@ -205,7 +205,7 @@ Tests live under `dotnet/tests/MongoDB.AgentFramework.Tests/RAG/` and were writt
   field-produces-null mapping, missing/non-numeric/non-finite `_ragScore` mapping errors, complete raw-document
   preservation with the reserved score alias stripped, `MongoException` translation, cancellation propagation,
   timeout translation, and a no-write-operations guarantee.
-- `MongoDBRAGContextProviderTests` — attributed message shape, standard `CitationAnnotation` (`Title`/`Url` from
+- `MongoDBRAGContextProviderTests` — one attributed `ChatRole.User` reference message (never `ChatRole.Tool`), standard `CitationAnnotation` (`Title`/`Url` from
   `SourceName`/`SourceUrl`, absent `Url` for a missing/invalid source URL) with the complete `MongoDBRAGResult` in
   `RawRepresentation`, empty-query short-circuit, empty-results handling, fail-open behavior for
   retrieval/embedding/timeout failures, capability-error and cancellation propagation, recent-message window

@@ -71,7 +71,7 @@ AIContext context = await contextProvider.InvokingAsync(
 Console.WriteLine($"  Instructions: {context.Instructions}");
 foreach (ChatMessage message in context.Messages ?? [])
 {
-    if (message.AdditionalProperties?.ContainsKey("_rag_id") is true)
+    if (message.AdditionalProperties?.ContainsKey("_rag_generated") is true)
     {
         Console.WriteLine($"  [{message.Role}] {message.Text}");
     }

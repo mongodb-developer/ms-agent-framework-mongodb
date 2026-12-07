@@ -268,13 +268,22 @@ internal sealed class FixtureAgent : AIAgent
         List<string> citations = (messages ?? [])
             .Select(static message =>
             {
-                string source = message.AdditionalProperties?.TryGetValue("_rag_source_name", out object? sourceName) == true &&
-                    sourceName is string sourceNameText &&
-                    !string.IsNullOrWhiteSpace(sourceNameText)
-                        ? sourceNameText
-                        : message.AdditionalProperties?.TryGetValue("_rag_id", out object? id) == true
-                            ? Convert.ToString(id, System.Globalization.CultureInfo.InvariantCulture) ?? "unknown"
-                            : "unknown";
+                if (message.AdditionalProperties?.ContainsKey("_rag_generated") != true)
+                {
+                    return string.Empty;
+                }
+
+                string source = "retrieved";
+                if (message.AdditionalProperties.TryGetValue("_rag_citations", out object? citations) &&
+                    citations is IEnumerable<Dictionary<string, object?>> records)
+                {
+                    source = string.Join(
+                        ",",
+                        records.Select(record => record.TryGetValue("sourceName", out object? name) && name is string text
+                            ? text
+                            : "unknown"));
+                }
+
                 return $"[{source}] {message.Text}";
             })
             .Where(static text => !string.IsNullOrWhiteSpace(text))
