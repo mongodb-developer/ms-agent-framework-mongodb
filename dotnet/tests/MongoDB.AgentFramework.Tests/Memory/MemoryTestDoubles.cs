@@ -67,6 +67,8 @@ internal sealed class MemoryCollectionState
 
     public BsonDocument? DeleteFilter { get; set; }
 
+    public BsonDocument? FindFilter { get; set; }
+
     public Exception? InsertException { get; set; }
 
     public Func<IReadOnlyList<BsonDocument>, CancellationToken, Task>? InsertHandler { get; set; }
@@ -208,6 +210,11 @@ internal class MemoryCollectionProxy : DispatchProxy
 
         if (method == "FindAsync")
         {
+            var filter = (FilterDefinition<BsonDocument>)args![0]!;
+            State.FindFilter = filter.Render(
+                new RenderArgs<BsonDocument>(
+                    BsonDocumentSerializer.Instance,
+                    BsonSerializer.SerializerRegistry));
             return Task.FromResult<IAsyncCursor<BsonDocument>>(
                 new ListCursor<BsonDocument>(State.ListedDocuments));
         }

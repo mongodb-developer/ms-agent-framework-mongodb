@@ -459,61 +459,111 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
                         return;
                     }
 
-                    long firstSequence = await ReserveSequenceAsync(
-                        scope,
-                        reservationToken,
-                        candidates.Count,
-                        token).ConfigureAwait(false);
-                    DateTime now = DateTime.UtcNow;
-                    for (int ordinal = 0; ordinal < candidates.Count; ordinal++)
+                    DateTime previewNow = DateTime.UtcNow;
+                    foreach (BsonDocument candidate in candidates)
                     {
-                        BsonDocument candidate = candidates[ordinal];
-                        candidate["sequence"] = firstSequence + ordinal;
-                        candidate["created_at"] = now;
-                        if (_options.Retention is { } retention)
+                        if (existingById.ContainsKey(candidate["_id"].AsString))
                         {
-                            candidate["expires_at"] = now + retention;
-                        }
-
-                        if (existingById.TryGetValue(
-                                candidate["_id"].AsString,
-                                out BsonDocument? existing))
-                        {
-                            ValidateDuplicate(existing, candidate, includeSequence: true);
                             continue;
                         }
 
-                        try
-                        {
-                            await _collection.InsertOneAsync(
-                                candidate,
-                                cancellationToken: token).ConfigureAwait(false);
-                        }
-                        catch (MongoException exception) when (IsDuplicateKey(exception))
-                        {
-                            BsonDocument? duplicateExisting = await FindOneAsync(
-                                ScopeFilter(scope) &
-                                    Builders<BsonDocument>.Filter.Eq("_kind", "message") &
-                                    Builders<BsonDocument>.Filter.Eq(
-                                    "stable_message_id",
-                                    candidate["stable_message_id"]),
-                                token).ConfigureAwait(false);
-                            if (duplicateExisting is null)
-                            {
-                                throw;
-                            }
-
-                            ValidateDuplicate(
-                                duplicateExisting,
-                                candidate,
-                                includeSequence: true);
-                        }
+                        EnsureCandidateFits(candidate, sequence: 1, previewNow);
                     }
 
-                    await DeleteReservationAsync(
-                        scope,
-                        reservationToken,
-                        token).ConfigureAwait(false);
+                    bool reserved = false;
+                    try
+                    {
+                        long firstSequence = await ReserveSequenceAsync(
+                            scope,
+                            reservationToken,
+                            candidates.Count,
+                            token).ConfigureAwait(false);
+                        reserved = true;
+                        DateTime now = DateTime.UtcNow;
+                        for (int ordinal = 0; ordinal < candidates.Count; ordinal++)
+                        {
+                            BsonDocument candidate = candidates[ordinal];
+                            candidate["sequence"] = firstSequence + ordinal;
+                            candidate["created_at"] = now;
+                            if (_options.Retention is { } retention)
+                            {
+                                candidate["expires_at"] = now + retention;
+                            }
+
+                            if (existingById.TryGetValue(
+                                    candidate["_id"].AsString,
+                                    out BsonDocument? existing))
+                            {
+                                ValidateDuplicate(existing, candidate, includeSequence: true);
+                                continue;
+                            }
+
+                            EnsureCandidateFits(candidate, firstSequence + ordinal, now);
+                            try
+                            {
+                                await _collection.InsertOneAsync(
+                                    candidate,
+                                    cancellationToken: token).ConfigureAwait(false);
+                            }
+                            catch (MongoException exception) when (IsDuplicateKey(exception))
+                            {
+                                BsonDocument? duplicateExisting = await FindOneAsync(
+                                    ScopeFilter(scope) &
+                                        Builders<BsonDocument>.Filter.Eq("_kind", "message") &
+                                        Builders<BsonDocument>.Filter.Eq(
+                                        "stable_message_id",
+                                        candidate["stable_message_id"]),
+                                    token).ConfigureAwait(false);
+                                if (duplicateExisting is null)
+                                {
+                                    throw;
+                                }
+
+                                ValidateDuplicate(
+                                    duplicateExisting,
+                                    candidate,
+                                    includeSequence: true);
+                            }
+                            catch (FormatException exception)
+                            {
+                                throw BsonDocumentLimits.Oversized(
+                                    "MongoDB History message",
+                                    measuredBytes: null,
+                                    MaxDocumentBytes,
+                                    exception);
+                            }
+                        }
+
+                        await DeleteReservationAsync(
+                            scope,
+                            reservationToken,
+                            token).ConfigureAwait(false);
+                        reserved = false;
+                    }
+                    catch (Exception failure) when (IsDocumentLimitFailure(failure))
+                    {
+                        // A size rejection is not a retryable partial write. Remove only this attempt's
+                        // reservation so a later successful turn is not blocked by it. Other failures keep
+                        // the reservation so an idempotent retry can reuse the allocated sequence.
+                        if (reserved)
+                        {
+                            try
+                            {
+                                await DeleteReservationAsync(
+                                    scope,
+                                    reservationToken,
+                                    CancellationToken.None).ConfigureAwait(false);
+                            }
+                            catch (Exception cleanup) when (cleanup is not OperationCanceledException)
+                            {
+                                throw new MongoDBPersistenceException(
+                                    "MongoDB History persistence failed and the sequence reservation could not be removed.",
+                                    new AggregateException(failure, cleanup));
+                            }
+                        }
+
+                        throw;
+                    }
                 },
                 _options.PersistenceTimeout,
                 "MongoDB History persistence deadline exceeded.",
@@ -766,6 +816,22 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
     }
 
     /// <inheritdoc />
+    protected override ValueTask<IEnumerable<ChatMessage>> InvokingCoreAsync(
+        InvokingContext context,
+        CancellationToken cancellationToken)
+    {
+        // Request attachments are known before the model call. Reject an oversized message here so the
+        // model is not invoked for a turn that History cannot persist.
+        foreach (ChatMessage message in context.RequestMessages)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureHistoryDocumentFits(message, sequence: 1);
+        }
+
+        return base.InvokingCoreAsync(context, cancellationToken);
+    }
+
+    /// <inheritdoc />
     protected override async ValueTask<IEnumerable<ChatMessage>> ProvideChatHistoryAsync(
         InvokingContext context,
         CancellationToken cancellationToken) =>
@@ -934,6 +1000,52 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
                 Builders<BsonDocument>.Filter.Eq("_kind", "reservation") &
                 ScopeFilter(scope),
             cancellationToken).ConfigureAwait(false);
+    }
+
+    private static bool IsDocumentLimitFailure(Exception exception) =>
+        exception is FormatException ||
+        (exception is MongoDBPersistenceException persistence &&
+            persistence.Message.Contains("BSON document limit", StringComparison.Ordinal));
+
+    private int MaxDocumentBytes =>
+        BsonDocumentLimits.Resolve(_options.MaxDocumentBytes, nameof(_options.MaxDocumentBytes));
+
+    private void EnsureHistoryDocumentFits(ChatMessage message, long sequence)
+    {
+        BsonDocument payload = SerializeMessage(message);
+        var candidate = new BsonDocument
+        {
+            { "_id", "size-check" },
+            { "_kind", "message" },
+            { "schema_version", SchemaVersion },
+            { "framework_version", FrameworkSerializationVersion },
+            { "stable_message_id", message.MessageId ?? "size-check" },
+            { "message_id", message.MessageId is null ? BsonNull.Value : message.MessageId },
+            { "role", message.Role.Value },
+            { "message", payload },
+            { "sequence", sequence },
+            { "created_at", DateTime.UtcNow },
+        };
+        candidate.AddRange(SessionScope(_options.SessionId));
+        if (_options.Retention is { } retention)
+        {
+            candidate["expires_at"] = DateTime.UtcNow + retention;
+        }
+
+        BsonDocumentLimits.EnsureFits(candidate, MaxDocumentBytes, "MongoDB History message");
+    }
+
+    private void EnsureCandidateFits(BsonDocument candidate, long sequence, DateTime createdAt)
+    {
+        BsonDocument preview = candidate.DeepClone().AsBsonDocument;
+        preview["sequence"] = sequence;
+        preview["created_at"] = createdAt;
+        if (_options.Retention is { } retention && !preview.Contains("expires_at"))
+        {
+            preview["expires_at"] = createdAt + retention;
+        }
+
+        BsonDocumentLimits.EnsureFits(preview, MaxDocumentBytes, "MongoDB History message");
     }
 
     private static BsonDocument SerializeMessage(ChatMessage message)

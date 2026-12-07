@@ -1,3 +1,5 @@
+using Microsoft.Extensions.AI;
+
 namespace MongoDB.AgentFramework;
 
 /// <summary>Configuration for <see cref="MongoDBMemoryProvider"/>.</summary>
@@ -54,6 +56,19 @@ public sealed class MongoDBMemoryProviderOptions
     /// <summary>Gets or sets optional retention. Null stores permanent memories.</summary>
     public TimeSpan? Retention { get; set; }
 
+    /// <summary>
+    /// Gets or sets an optional transform applied to each eligible message before it is stored.
+    /// Return null, or a message with empty text, to skip that message. Throw to fail the store.
+    /// <see cref="OperationCanceledException"/> propagates. Null keeps the current store-all default.
+    /// </summary>
+    public Func<ChatMessage, CancellationToken, ValueTask<ChatMessage?>>? BeforeStore { get; set; }
+
+    /// <summary>
+    /// Gets or sets the maximum stored content length in UTF-16 characters, applied after
+    /// <see cref="BeforeStore"/>. Null means no limit. Content over the limit is rejected, not truncated.
+    /// </summary>
+    public int? MaxContentLength { get; set; }
+
     /// <summary>Validates all options without contacting MongoDB.</summary>
     public void Validate()
     {
@@ -92,6 +107,11 @@ public sealed class MongoDBMemoryProviderOptions
             throw new MongoDBConfigurationException("Retention must be positive.");
         }
 
+        if (MaxContentLength is < 1)
+        {
+            throw new MongoDBConfigurationException("MaxContentLength must be at least 1 character when set.");
+        }
+
         ValidateTimeout(RetrievalTimeout, nameof(RetrievalTimeout));
         ValidateTimeout(PersistenceTimeout, nameof(PersistenceTimeout));
     }
@@ -122,6 +142,8 @@ public sealed class MongoDBMemoryProviderOptions
             RetrievalTimeout = RetrievalTimeout,
             PersistenceTimeout = PersistenceTimeout,
             Retention = Retention,
+            BeforeStore = BeforeStore,
+            MaxContentLength = MaxContentLength,
         };
     }
 

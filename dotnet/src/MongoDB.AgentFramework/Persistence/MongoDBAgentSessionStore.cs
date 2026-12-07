@@ -463,10 +463,19 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                     { "session", payload },
                 };
                 candidate.AddRange(scope);
+                EnsureSessionDocumentFits(candidate);
                 try
                 {
                     await _collection.InsertOneAsync(candidate, cancellationToken: token)
                         .ConfigureAwait(false);
+                }
+                catch (FormatException exception)
+                {
+                    throw BsonDocumentLimits.Oversized(
+                        "MongoDB Session Store snapshot",
+                        measuredBytes: null,
+                        MaxDocumentBytes,
+                        exception);
                 }
                 catch (MongoException exception) when (IsDuplicateKey(exception))
                 {
@@ -559,6 +568,7 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
                 DateTimeOffset now = _clock();
                 DateTimeOffset? effectiveExpiresAt = expiresAt ?? DefaultExpiresAt(now);
                 bool expiryIsDefaultDerived = expiresAt is null && effectiveExpiresAt is not null;
+                EnsureSessionDocumentFits(SessionSizeProbe(scope, sessionId, payload, now, effectiveExpiresAt));
                 FilterDefinition<BsonDocument> filter = IdentityFilter(scope) &
                     Builders<BsonDocument>.Filter.Eq("schema_version", SchemaVersion) &
                     Builders<BsonDocument>.Filter.Eq("framework_version", FrameworkSerializationVersion);
@@ -1035,6 +1045,34 @@ public sealed class MongoDBAgentSessionStore : IAsyncDisposable
     private static FilterDefinition<BsonDocument> NotExpiredFilter() =>
         Builders<BsonDocument>.Filter.Eq("expires_at", BsonNull.Value) |
         Builders<BsonDocument>.Filter.Gt("expires_at", DateTime.UtcNow);
+
+    private int MaxDocumentBytes =>
+        BsonDocumentLimits.Resolve(_options.MaxDocumentBytes, nameof(_options.MaxDocumentBytes));
+
+    private void EnsureSessionDocumentFits(BsonDocument document) =>
+        BsonDocumentLimits.EnsureFits(document, MaxDocumentBytes, "MongoDB Session Store snapshot");
+
+    private static BsonDocument SessionSizeProbe(
+        BsonDocument scope,
+        string sessionId,
+        BsonBinaryData payload,
+        DateTimeOffset now,
+        DateTimeOffset? expiresAt)
+    {
+        var probe = new BsonDocument
+        {
+            { "_id", ScopedId(scope, sessionId) },
+            { "schema_version", SchemaVersion },
+            { "framework_version", FrameworkSerializationVersion },
+            { "version", 1L },
+            { "created_at", now.UtcDateTime },
+            { "updated_at", now.UtcDateTime },
+            { "expires_at", expiresAt is { } expires ? expires.UtcDateTime : BsonNull.Value },
+            { "session", payload },
+        };
+        probe.AddRange(scope);
+        return probe;
+    }
 
     private DateTimeOffset? DefaultExpiresAt(DateTimeOffset now) =>
         _options.DefaultExpiration is { } defaultExpiration ? now + defaultExpiration : null;

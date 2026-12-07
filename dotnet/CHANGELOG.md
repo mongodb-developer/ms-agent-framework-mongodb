@@ -18,6 +18,16 @@ for full detail.
 
 ### Added
 
+- Memory `BeforeStore` can filter or transform messages before they are embedded. Null or empty transformed text skips that message. Callback failures fail the batch with `MongoDBPersistenceException` and store nothing. `MaxContentLength` rejects, and does not truncate, content over a character limit.
+- Recalled Memory messages include a stable origin line with session and creation time, marked as not an instruction. `ListEntriesAsync` returns content inside the requested scope. `DeleteByOriginAsync` deletes by session, user, message id, and inclusive creation-time range without widening the authorization scope.
+- `MaxDocumentBytes` on History, session store, and checkpoint options rejects a serialized document over the configured limit, defaulting to MongoDB's 16 MiB BSON limit. Oversized History input is rejected before the model call. A failed History write removes its sequence reservation. Attachment bytes are not stripped.
+
+### Fixed
+
+- History, session store, and checkpoint writes no longer surface a raw driver `FormatException` when a document exceeds the BSON size limit.
+
+### Added
+
 - Native reranking for `MongoDBRAGProvider`: `MongoDBRAGProviderOptions.EnableReranking`,
   `RerankModel` (default `rerank-2.5`), and `RerankCandidateCount` append MongoDB's native `$rerank` stage
   (Atlas Native Reranking, GA on MongoDB Atlas with MongoDB 9.0+; requires Native Reranking enabled in Project

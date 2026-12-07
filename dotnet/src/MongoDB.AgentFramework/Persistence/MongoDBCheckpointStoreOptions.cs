@@ -46,6 +46,12 @@ public sealed record MongoDBCheckpointStoreOptions
     /// <summary>Gets the optional complete save/delete deadline.</summary>
     public TimeSpan? PersistenceTimeout { get; init; }
 
+    /// <summary>
+    /// Gets the maximum serialized BSON document size, in bytes, accepted for one checkpoint.
+    /// Null uses MongoDB's 16 MiB limit. Oversized checkpoints are rejected and are not stripped.
+    /// </summary>
+    public int? MaxDocumentBytes { get; init; }
+
     /// <summary>Validates configuration without contacting MongoDB.</summary>
     public void Validate()
     {
@@ -69,13 +75,15 @@ public sealed record MongoDBCheckpointStoreOptions
         ValidateDuration(DefaultExpiration, nameof(DefaultExpiration));
         ValidateDuration(RetrievalTimeout, nameof(RetrievalTimeout));
         ValidateDuration(PersistenceTimeout, nameof(PersistenceTimeout));
+        _ = Internal.BsonDocumentLimits.Resolve(MaxDocumentBytes, nameof(MaxDocumentBytes));
     }
 
     /// <summary>Redacts <see cref="ContinuationTokenSigningKey"/> so it is never accidentally logged or displayed.</summary>
     public override string ToString() =>
         $"{nameof(MongoDBCheckpointStoreOptions)} {{ TenantId = {TenantId ?? "<null>"}, WorkflowId = {WorkflowId}, " +
         $"ContinuationTokenSigningKey = <redacted>, DefaultExpiration = {DefaultExpiration}, " +
-        $"RetrievalTimeout = {RetrievalTimeout}, PersistenceTimeout = {PersistenceTimeout} }}";
+        $"RetrievalTimeout = {RetrievalTimeout}, PersistenceTimeout = {PersistenceTimeout}, " +
+        $"MaxDocumentBytes = {MaxDocumentBytes} }}";
 
     internal static string RequireText(string value, string name)
     {

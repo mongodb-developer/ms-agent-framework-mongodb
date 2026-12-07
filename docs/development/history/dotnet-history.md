@@ -28,8 +28,14 @@ Driver failures preserve their cause in stable retrieval or persistence errors.
 
 ## Framework lifecycle and data flow
 
-The provider overrides only `ProvideChatHistoryAsync` and
-`StoreChatHistoryAsync`. The public base provider continues to filter stored
+The provider overrides `InvokingCoreAsync`, `ProvideChatHistoryAsync`, and
+`StoreChatHistoryAsync`. `InvokingCoreAsync` rejects a request message whose
+serialized History document would exceed `MaxDocumentBytes` (default 16 MiB)
+before the model is called. Persistence measures the final BSON document,
+including encoding overhead, and throws `MongoDBPersistenceException` instead of
+a driver `FormatException`. A size rejection removes that attempt's sequence
+reservation. Other write failures keep the reservation so a retry can reuse it.
+Attachment bytes are not stripped. The public base provider continues to filter stored
 request/response messages, merge loaded history with current input, stamp loaded
 messages as `AgentRequestMessageSourceType.ChatHistory`, and avoid re-storing
 history-origin messages. Direct storage and lifecycle storage use the same exact

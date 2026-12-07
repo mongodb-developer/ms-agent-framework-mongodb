@@ -989,6 +989,18 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
         BsonBinaryData payloadBytes = SerializePayload(payload);
         DateTimeOffset now = _clock();
         DateTimeOffset? effectiveExpiresAt = expiresAt ?? DefaultExpiresAt(now);
+        BsonDocumentLimits.EnsureFits(
+            BuildCheckpointDocument(
+                scope,
+                sessionId,
+                checkpointId,
+                parentCheckpointId,
+                sequence: 1,
+                payloadBytes,
+                now,
+                effectiveExpiresAt),
+            MaxDocumentBytes,
+            "MongoDB Workflow Checkpoint");
 
         // Check for an existing checkpoint before opening a transaction, so a purely idempotent retry (the
         // common case) never opens a transaction or burns a sequence value.
@@ -1049,6 +1061,14 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
                 "checkpoint write commit atomically. This deployment rejected the transaction as unsupported, " +
                 "so no ordering guarantee could be honored; the checkpoint was not written. Deploy against a " +
                 "replica set or sharded cluster, or mongos, to use this store.",
+                exception);
+        }
+        catch (FormatException exception)
+        {
+            throw BsonDocumentLimits.Oversized(
+                "MongoDB Workflow Checkpoint",
+                measuredBytes: null,
+                MaxDocumentBytes,
                 exception);
         }
         catch (OperationCanceledException)
@@ -1150,6 +1170,9 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
             cancellationToken).ConfigureAwait(false);
         return result["sequence_value"].ToInt64();
     }
+
+    private int MaxDocumentBytes =>
+        BsonDocumentLimits.Resolve(_options.MaxDocumentBytes, nameof(_options.MaxDocumentBytes));
 
     private static BsonDocument BuildCheckpointDocument(
         BsonDocument scope,

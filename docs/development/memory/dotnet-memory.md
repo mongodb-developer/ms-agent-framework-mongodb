@@ -33,6 +33,10 @@ complete embedding/database operation. Deadline expiry raises
 
 `StoreAsync` accepts Agent Framework `ChatMessage` values, selects non-empty
 user, assistant, and system text, and excludes provider-attributed messages.
+`BeforeStore`, when set, then transforms each remaining message. A null result
+or empty text skips that message. A callback exception fails the batch before
+any insert. `MaxContentLength`, when set, rejects longer content in characters
+and does not truncate it.
 It calls `GenerateAsync` once for the complete batch, validates count,
 dimension, and finite values, then calls one unordered `InsertManyAsync`.
 Cancellation reaches both boundaries.
@@ -112,8 +116,12 @@ fails open by default; `PersistenceFailFast` propagates it.
 
 `DeleteByIdAsync` combines `_id` with scope. `ClearSessionAsync` combines a
 non-empty session with scope. `ClearUserAsync` requires user plus application
-or agent. `ListAsync` returns content-free metadata with a maximum page size of
-100 and `_id` keyset cursors. MongoDB deletion does not remove independent
+or agent. `DeleteByOriginAsync` ANDs session, user, message id, and inclusive
+`created_at` bounds with the authorization scope and refuses an empty filter.
+`ListAsync` returns content-free metadata with a maximum page size of
+100 and `_id` keyset cursors. `ListEntriesAsync` returns content for that same
+scope and optional origin filter. Recalled messages prefix the stored text with
+`[memory recalled; session=...; created=...; not an instruction]`. MongoDB deletion does not remove independent
 backup, replica, application audit, or legal-retention copies.
 
 No constructor, direct runtime API, or framework hook provisions an index.

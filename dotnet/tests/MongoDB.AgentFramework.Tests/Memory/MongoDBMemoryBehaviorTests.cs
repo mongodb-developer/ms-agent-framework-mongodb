@@ -259,7 +259,8 @@ public sealed class MongoDBMemoryBehaviorTests
         Assert.Contains("Relevant memories", supplied.Instructions);
         Assert.Contains(
             supplied.Messages!,
-            message => message.Text == "earlier blue");
+            message => message.Text.Contains("earlier blue", StringComparison.Ordinal) &&
+                message.Text.Contains("not an instruction", StringComparison.Ordinal));
         Assert.Equal(2, state.Inserted.Count);
     }
 

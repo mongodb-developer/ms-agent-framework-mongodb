@@ -88,7 +88,11 @@ concurrency errors.
 ## Lifecycle and data flow
 
 Every session is stored as exactly one document: there is no message log or
-event stream, only the latest authorized snapshot and its version. The
+event stream, only the latest authorized snapshot and its version. Create and
+set measure the serialized BSON document before writing. A document over
+`MaxDocumentBytes` (default 16 MiB) fails with `MongoDBPersistenceException`
+and is not inserted. The same check applies to checkpoint documents before a
+transaction is opened. The
 internal `Internal.Persistence.IAgentSessionCodec` seam isolates
 "(de)serialize a session through an `AIAgent`" from the rest of the store; its
 only implementation today, `AIAgentSessionCodec`, wraps

@@ -28,6 +28,12 @@ public sealed record MongoDBAgentSessionStoreOptions
     /// <summary>Gets the optional complete create/set/delete deadline.</summary>
     public TimeSpan? PersistenceTimeout { get; init; }
 
+    /// <summary>
+    /// Gets the maximum serialized BSON document size, in bytes, accepted for one session snapshot.
+    /// Null uses MongoDB's 16 MiB limit. Oversized snapshots are rejected and are not stripped.
+    /// </summary>
+    public int? MaxDocumentBytes { get; init; }
+
     /// <summary>Validates configuration without contacting MongoDB.</summary>
     public void Validate()
     {
@@ -46,6 +52,7 @@ public sealed record MongoDBAgentSessionStoreOptions
         ValidateDuration(DefaultExpiration, nameof(DefaultExpiration));
         ValidateDuration(RetrievalTimeout, nameof(RetrievalTimeout));
         ValidateDuration(PersistenceTimeout, nameof(PersistenceTimeout));
+        _ = Internal.BsonDocumentLimits.Resolve(MaxDocumentBytes, nameof(MaxDocumentBytes));
     }
 
     internal static string RequireText(string value, string name)

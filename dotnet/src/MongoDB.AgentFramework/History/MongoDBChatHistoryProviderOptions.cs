@@ -41,6 +41,12 @@ public sealed record MongoDBChatHistoryProviderOptions
     /// <summary>Gets the base-provider filter applied to response messages before storage.</summary>
     public Func<IEnumerable<ChatMessage>, IEnumerable<ChatMessage>>? StoreInputResponseMessageFilter { get; init; }
 
+    /// <summary>
+    /// Gets the maximum serialized BSON document size, in bytes, accepted for one History message.
+    /// Null uses MongoDB's 16 MiB limit. Oversized messages are rejected and are not stripped.
+    /// </summary>
+    public int? MaxDocumentBytes { get; init; }
+
     /// <summary>Validates configuration without contacting MongoDB.</summary>
     public void Validate()
     {
@@ -61,6 +67,7 @@ public sealed record MongoDBChatHistoryProviderOptions
         ValidateDuration(Retention, nameof(Retention));
         ValidateDuration(RetrievalTimeout, nameof(RetrievalTimeout));
         ValidateDuration(PersistenceTimeout, nameof(PersistenceTimeout));
+        _ = Internal.BsonDocumentLimits.Resolve(MaxDocumentBytes, nameof(MaxDocumentBytes));
     }
 
     internal static string RequireText(string value, string name)

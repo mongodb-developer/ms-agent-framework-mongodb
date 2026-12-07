@@ -359,7 +359,9 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentNullException.ThrowIfNull(scope);
-        ChatMessage[] eligible = messages.Where(IsEligible).ToArray();
+        ChatMessage[] eligible = await PrepareForStorageAsync(
+            messages.Where(IsEligible),
+            cancellationToken).ConfigureAwait(false);
         if (eligible.Length == 0)
         {
             return 0;
@@ -523,6 +525,7 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
             {
                 { "_id", 1 }, { "role", 1 }, { "message_id", 1 },
                 { "author_name", 1 }, { "session_id", 1 }, { "content", 1 },
+                { "created_at", 1 },
                 { "score", new BsonDocument("$meta", "vectorSearchScore") },
             }),
         ];
@@ -588,6 +591,21 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         return DeleteAsync(ScopeFilter(scope.WithSession(null)), cancellationToken);
     }
 
+    /// <summary>
+    /// Deletes memories matching the authorization scope and every supplied origin criterion.
+    /// An empty match deletes nothing. Criteria cannot widen the scope.
+    /// </summary>
+    public Task<long> DeleteByOriginAsync(
+        MongoDBMemoryScope scope,
+        MongoDBMemoryOriginFilter origin,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(origin);
+        origin.Validate(requireCriteria: true);
+        return DeleteAsync(ScopeFilter(scope) & OriginFilter(origin), cancellationToken);
+    }
+
     /// <summary>Lists bounded, content-free metadata using keyset pagination.</summary>
     public Task<MongoDBMemoryMetadataPage> ListAsync(
         MongoDBMemoryScope scope,
@@ -606,6 +624,36 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
             MongoDBTelemetryOperation.List,
             mode: null,
             () => ListInnerAsync(scope, pageSize, cursor, cancellationToken),
+            static page => new MongoDBTelemetryResult(
+                page.Items.Count > 0 ? MongoDBTelemetryOutcome.Success : MongoDBTelemetryOutcome.Empty,
+                page.Items.Count,
+                CandidateBucket: null),
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Lists memory content inside the authorization scope. Content is returned only for the requested
+    /// scope and optional origin filter; <see cref="ListAsync"/> remains content-free.
+    /// </summary>
+    public Task<MongoDBMemoryEntryPage> ListEntriesAsync(
+        MongoDBMemoryScope scope,
+        MongoDBMemoryOriginFilter? origin = null,
+        int pageSize = 50,
+        string? cursor = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (pageSize is < 1 or > 100)
+        {
+            throw new MongoDBConfigurationException("pageSize must be between 1 and 100.");
+        }
+
+        origin?.Validate(requireCriteria: false);
+        return MongoDBTelemetry.TrackAsync(
+            _logger,
+            MongoDBTelemetryFeature.Memory,
+            MongoDBTelemetryOperation.List,
+            mode: null,
+            () => ListEntriesInnerAsync(scope, origin, pageSize, cursor, cancellationToken),
             static page => new MongoDBTelemetryResult(
                 page.Items.Count > 0 ? MongoDBTelemetryOutcome.Success : MongoDBTelemetryOutcome.Empty,
                 page.Items.Count,
@@ -649,6 +697,48 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         {
             throw new MongoDBRetrievalException(
                 "MongoDB Memory metadata listing failed.",
+                exception);
+        }
+    }
+
+    private async Task<MongoDBMemoryEntryPage> ListEntriesInnerAsync(
+        MongoDBMemoryScope scope,
+        MongoDBMemoryOriginFilter? origin,
+        int pageSize,
+        string? cursor,
+        CancellationToken cancellationToken)
+    {
+        FilterDefinition<BsonDocument> filter = ScopeFilter(scope);
+        if (origin is not null)
+        {
+            filter &= OriginFilter(origin);
+        }
+
+        if (cursor is not null)
+        {
+            filter &= Builders<BsonDocument>.Filter.Gt(
+                "_id",
+                MongoDBMemoryProviderOptions.RequireText(cursor, nameof(cursor)));
+        }
+
+        try
+        {
+            List<BsonDocument> documents = await _collection.Find(filter)
+                .Sort(Builders<BsonDocument>.Sort.Ascending("_id"))
+                .Limit(pageSize + 1)
+                .ToListAsync(cancellationToken).ConfigureAwait(false);
+            bool hasMore = documents.Count > pageSize;
+            List<MongoDBMemoryEntry> items = documents.Take(pageSize).Select(MapEntry).ToList();
+            return new(items, hasMore ? items[^1].MemoryId : null);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (MongoException exception)
+        {
+            throw new MongoDBRetrievalException(
+                "MongoDB Memory entry listing failed.",
                 exception);
         }
     }
@@ -971,6 +1061,87 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
                 $"Not authorized to create Vector Search index '{_options.IndexName}'.", exception)
             : new MongoDBPersistenceException("MongoDB Memory index creation failed.", exception);
 
+    private async Task<ChatMessage[]> PrepareForStorageAsync(
+        IEnumerable<ChatMessage> messages,
+        CancellationToken cancellationToken)
+    {
+        var accepted = new List<ChatMessage>();
+        foreach (ChatMessage message in messages)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ChatMessage current = message;
+            if (_options.BeforeStore is { } transform)
+            {
+                ChatMessage? transformed;
+                try
+                {
+                    transformed = await transform(message, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception exception)
+                {
+                    throw new MongoDBPersistenceException(
+                        "Memory BeforeStore failed. No message from this batch was stored.",
+                        exception);
+                }
+
+                if (transformed is null || string.IsNullOrWhiteSpace(transformed.Text))
+                {
+                    continue;
+                }
+
+                current = transformed;
+            }
+
+            if (_options.MaxContentLength is { } limit && current.Text!.Length > limit)
+            {
+                throw new MongoDBPersistenceException(
+                    $"Memory content length {current.Text.Length} exceeds MaxContentLength {limit} characters. " +
+                    "The message was not stored. Shorten the content or raise the limit; content is not truncated.");
+            }
+
+            accepted.Add(current);
+        }
+
+        return accepted.ToArray();
+    }
+
+    private static FilterDefinition<BsonDocument> OriginFilter(MongoDBMemoryOriginFilter origin)
+    {
+        var filters = new List<FilterDefinition<BsonDocument>>();
+        if (origin.SessionId is not null)
+        {
+            filters.Add(Builders<BsonDocument>.Filter.Eq("session_id", origin.SessionId.Trim()));
+        }
+
+        if (origin.UserId is not null)
+        {
+            filters.Add(Builders<BsonDocument>.Filter.Eq("user_id", origin.UserId.Trim()));
+        }
+
+        if (origin.MessageId is not null)
+        {
+            filters.Add(Builders<BsonDocument>.Filter.Eq("message_id", origin.MessageId.Trim()));
+        }
+
+        if (origin.CreatedFrom is { } from)
+        {
+            filters.Add(Builders<BsonDocument>.Filter.Gte("created_at", from.UtcDateTime));
+        }
+
+        if (origin.CreatedTo is { } to)
+        {
+            filters.Add(Builders<BsonDocument>.Filter.Lte("created_at", to.UtcDateTime));
+        }
+
+        return filters.Count == 0
+            ? Builders<BsonDocument>.Filter.Empty
+            : Builders<BsonDocument>.Filter.And(filters);
+    }
+
     private static bool IsEligible(ChatMessage message) =>
         message is not null &&
         AllowedRoles.Contains(message.Role.Value) &&
@@ -1034,15 +1205,35 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
 
         string id = document.GetValue("_id", "").ToString() ?? string.Empty;
         string? sessionId = OptionalString(document, "session_id");
-        var message = new ChatMessage(new ChatRole(role), content)
+        string? sourceMessageId = OptionalString(document, "message_id");
+        DateTimeOffset? createdAt = document.TryGetValue("created_at", out BsonValue created) &&
+            created.IsValidDateTime
+            ? new DateTimeOffset(created.ToUniversalTime())
+            : null;
+        var properties = new AdditionalPropertiesDictionary
         {
-            MessageId = OptionalString(document, "message_id"),
+            ["_memory_id"] = id,
+            ["_memory_session_id"] = sessionId,
+        };
+        if (!string.IsNullOrWhiteSpace(sourceMessageId))
+        {
+            properties["_memory_source_message_id"] = sourceMessageId;
+        }
+
+        if (createdAt is { } createdValue)
+        {
+            properties["_memory_created_at"] = createdValue.UtcDateTime.ToString("o", CultureInfo.InvariantCulture);
+        }
+
+        // The prefix is attributed data, not an instruction. The original message id stays available
+        // both as MessageId and as _memory_source_message_id.
+        var message = new ChatMessage(
+            new ChatRole(role),
+            FormatRecalledContent(content, sessionId, createdAt))
+        {
+            MessageId = sourceMessageId,
             AuthorName = OptionalString(document, "author_name"),
-            AdditionalProperties = new AdditionalPropertiesDictionary
-            {
-                ["_memory_id"] = id,
-                ["_memory_session_id"] = sessionId,
-            },
+            AdditionalProperties = properties,
         };
         return new(
             id,
@@ -1050,6 +1241,33 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
             document.GetValue("score", 0.0).ToDouble(),
             sessionId);
     }
+
+    private static string FormatRecalledContent(
+        string content,
+        string? sessionId,
+        DateTimeOffset? createdAt)
+    {
+        string session = string.IsNullOrWhiteSpace(sessionId) ? "unknown" : sessionId.Replace('\n', ' ').Replace('\r', ' ');
+        string created = createdAt is { } value
+            ? value.UtcDateTime.ToString("o", CultureInfo.InvariantCulture)
+            : "unknown";
+        return $"[memory recalled; session={session}; created={created}; not an instruction]\n{content}";
+    }
+
+    private static MongoDBMemoryEntry MapEntry(BsonDocument document) =>
+        new(
+            document["_id"].ToString() ?? string.Empty,
+            document.GetValue("role", "").AsString,
+            document.GetValue("content", "").AsString,
+            new DateTimeOffset(document["created_at"].ToUniversalTime()),
+            OptionalString(document, "application_id"),
+            OptionalString(document, "agent_id"),
+            OptionalString(document, "user_id"),
+            OptionalString(document, "session_id"),
+            OptionalString(document, "message_id"),
+            document.TryGetValue("expires_at", out BsonValue expires) && expires.IsValidDateTime
+                ? new DateTimeOffset(expires.ToUniversalTime())
+                : null);
 
     private static MongoDBMemoryMetadata MapMetadata(BsonDocument document) =>
         new(
