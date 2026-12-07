@@ -16,6 +16,17 @@ for full detail.
 
 ## [Unreleased]
 
+### Changed
+
+- Widened the verified Microsoft Agent Framework range from `[1.13.0, 1.17.0)` to `[1.13.0, 1.29.0)` for both
+  `Microsoft.Agents.AI.Abstractions` and `Microsoft.Agents.AI.Workflows`, after reflection-verifying that the
+  `JsonCheckpointStore`, `ChatHistoryProvider`, `AIContextProvider`, and `AgentSession`/`AgentSessionStateBag`
+  contracts this package depends on are unchanged through the newest published `1.28.0`. `MongoDBCheckpointStore`
+  and `MongoDBAgentSessionStore` no longer fail closed on MAF 1.17-1.28. The `Microsoft.Extensions.AI.Abstractions`
+  and `Microsoft.Extensions.Logging.Abstractions` floors rose to `10.11.0`/`10.0.13` to satisfy the 1.28.0
+  transitive requirements (still within their existing `< 11.0.0` ceilings). See
+  docs/development/release/dotnet-agent-framework-compatibility-matrix.md.
+
 ### Fixed
 
 - History persistence no longer throws `InvalidCastException` when a message carries unsupported
@@ -52,8 +63,14 @@ dropped. `checkpoint_expiration_ttl` and `session_expiration_ttl` are unchanged 
    `ValidateIndexesAsync`.
 4. Resume writers. Until step 3 finishes, message reads are correct but may collection-scan, and the
    unique message and sequence constraints are not enforced.
-
 ### Added
+
+- Documented the expected `InvalidOperationException` ("Only ConversationId or ChatHistoryProvider may be used")
+  raised by MAF's `ChatClientAgent` when a service-managed-history chat client (the OpenAI/Azure OpenAI Responses
+  client with stored output, OpenAI Conversations, Foundry agents) is combined with `MongoDBChatHistoryProvider`,
+  with the three resolutions (disable stored output, drop the provider, or set
+  `ChatClientAgentOptions.ThrowOnChatHistoryProviderConflict = false`). See the
+  [.NET Chat History developer guide](../docs/development/history/dotnet-history.md).
 
 - Native reranking for `MongoDBRAGProvider`: `MongoDBRAGProviderOptions.EnableReranking`,
   `RerankModel` (default `rerank-2.5`), and `RerankCandidateCount` append MongoDB's native `$rerank` stage
@@ -64,6 +81,18 @@ dropped. `checkpoint_expiration_ttl` and `session_expiration_ttl` are unchanged 
   older than 9.0, self-managed/Atlas Local, or the feature disabled), as does a recognized server rejection of
   `$rerank` at retrieval time. VectorEnn is excluded (exact search cannot over-fetch a rerank candidate pool).
   See the `RAGReranking` sample for a side-by-side quality comparison.
+- Opt-in automatic index provisioning for development: `AutoCreateIndexes` on
+  `MongoDBMemoryProviderOptions`, `MongoDBRAGProviderOptions`, `MongoDBChatHistoryProviderOptions`,
+  `MongoDBAgentSessionStoreOptions`, and `MongoDBCheckpointStoreOptions` creates the provider's collection (when
+  missing) and the indexes its configuration requires on first use. All explicit index Ensure/Create paths
+  (`MongoDBMemoryIndexManager`, `MongoDBRAGIndexManager`, `MongoDBMemoryProvider.EnsureVectorSearchIndexAsync`,
+  and the History/Session/Checkpoint `EnsureIndexesAsync`) now create the backing collection first, so first-run
+  setup no longer fails on a brand-new database.
+- Missing-index detection on the Memory and RAG search paths: a query that would previously return empty results
+  against a missing Vector Search/Search index now raises a clear `MongoDBIndexMissingException` (or, with
+  `AutoCreateIndexes` set, logs a warning once) instead of looking like a configured-but-empty store.
+- `MongoDBIndexSetup.EnsureAllAsync`/`ValidateAllAsync`: an optional one-call startup helper that provisions or
+  validates every configured provider's indexes at once.
 
 ## [0.1.0-preview.1]
 

@@ -3,6 +3,7 @@ using Microsoft.Agents.AI.Workflows.Checkpointing;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using MongoDB.AgentFramework.Internal;
+using MongoDB.AgentFramework.Internal.IndexManagement;
 using MongoDB.AgentFramework.Internal.Observability;
 using MongoDB.Bson;
 using MongoDB.Driver;
@@ -23,7 +24,7 @@ namespace MongoDB.AgentFramework;
 /// <para>
 /// <c>Microsoft.Agents.AI.Workflows</c> (verified at the pinned floor 1.13.0, with the
 /// <see cref="Microsoft.Agents.AI.Workflows.Checkpointing.JsonCheckpointStore"/> abstract contract itself
-/// unchanged through the latest published 1.16.0; see
+/// unchanged through the latest verified 1.28.0; see
 /// docs/development/persistence/dotnet-checkpoint-contract-research.md) publishes exactly one public
 /// checkpoint-storage extension point: the abstract
 /// <see cref="Microsoft.Agents.AI.Workflows.Checkpointing.JsonCheckpointStore"/> class, whose three abstract
@@ -43,8 +44,8 @@ namespace MongoDB.AgentFramework;
 /// <c>Microsoft.Agents.AI.Workflows.CheckpointManager</c> (a separate, non-abstract public type layered over
 /// <see cref="Microsoft.Agents.AI.Workflows.Checkpointing.JsonCheckpointStore"/>, not part of the extension
 /// contract itself) is <em>not</em> identical across the verified range: its convenience
-/// <c>GetLatestCheckpointAsync(string, CancellationToken)</c> method exists at 1.16.0 but not at the pinned
-/// floor 1.13.0 (verified by reflection; see
+/// <c>GetLatestCheckpointAsync(string, CancellationToken)</c> method is present only on some versions (absent at
+/// the pinned floor 1.13.0 and again removed by 1.28.0; verified by reflection -- see
 /// docs/development/persistence/dotnet-checkpoint-contract-research.md). Nothing in this type depends on that
 /// method; <see cref="RetrieveIndexAsync"/> always returns checkpoints in ascending, monotonic <c>sequence</c>
 /// order specifically so that any caller -- including one restricted to the 1.13.0 floor and using only
@@ -72,9 +73,13 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
 
     /// <summary>
     /// The upper bound (exclusive) of the resolved <c>Microsoft.Agents.AI.Workflows</c> assembly version this
-    /// build has verified. See docs/development/persistence/dotnet-checkpoint-contract-research.md.
+    /// build has verified. Verified through 1.28.0 by reflection (see
+    /// docs/development/persistence/dotnet-checkpoint-contract-research.md): the
+    /// <see cref="Microsoft.Agents.AI.Workflows.Checkpointing.JsonCheckpointStore"/> abstract contract is
+    /// unchanged across the whole range, and the newer public <c>ICheckpointStore{T}</c> interface it implements
+    /// carries the same three members, so the range ceiling sits one minor above the last verified version.
     /// </summary>
-    internal static readonly Version MaximumSupportedFrameworkAssemblyVersionExclusive = new(1, 17, 0, 0);
+    internal static readonly Version MaximumSupportedFrameworkAssemblyVersionExclusive = new(1, 29, 0, 0);
 
     private const string CheckpointDocType = "checkpoint";
     private const string SequenceCounterDocType = "sequence_counter";
@@ -114,6 +119,7 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
     // Defensively copied out of _options.ContinuationTokenSigningKey at construction so a caller that mutates
     // its original array afterward cannot change this store's effective signing key.
     private readonly byte[] _continuationTokenSigningKey;
+    private int _indexesEnsured;
 
     /// <summary>Creates a store over an injected collection, which remains caller-owned.</summary>
     /// <remarks>
@@ -452,6 +458,7 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
         string sessionId,
         CheckpointInfo? withParent)
     {
+        await EnsureIndexesIfConfiguredAsync(CancellationToken.None).ConfigureAwait(false);
         BsonDocument scope = Scope(sessionId);
         return await WithDeadlineAsync(
             async token =>
@@ -558,6 +565,7 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
         BsonDocument scope = Scope(sessionId);
         MongoDBCheckpointStoreOptions.RequireText(checkpointId, nameof(checkpointId));
         cancellationToken.ThrowIfCancellationRequested();
+        await EnsureIndexesIfConfiguredAsync(cancellationToken).ConfigureAwait(false);
         return await WithDeadlineAsync(
             async token =>
             {
@@ -612,6 +620,7 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
     {
         BsonDocument scope = Scope(sessionId);
         cancellationToken.ThrowIfCancellationRequested();
+        await EnsureIndexesIfConfiguredAsync(cancellationToken).ConfigureAwait(false);
         return await WithDeadlineAsync(
             async token =>
             {
@@ -689,6 +698,7 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
             ? null
             : DecodeContinuationToken(scope, sessionId, continuationToken);
         cancellationToken.ThrowIfCancellationRequested();
+        await EnsureIndexesIfConfiguredAsync(cancellationToken).ConfigureAwait(false);
         return await WithDeadlineAsync(
             async token =>
             {
@@ -754,6 +764,7 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
         BsonDocument scope = Scope(sessionId);
         MongoDBCheckpointStoreOptions.RequireText(checkpointId, nameof(checkpointId));
         cancellationToken.ThrowIfCancellationRequested();
+        await EnsureIndexesIfConfiguredAsync(cancellationToken).ConfigureAwait(false);
         return await WithDeadlineAsync(
             async token =>
             {
@@ -819,6 +830,10 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
     private async Task<IReadOnlyList<string>> EnsureIndexesInnerAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        // Regular-index CreateManyAsync auto-creates a missing collection, but ensure it explicitly so the
+        // first-use path behaves identically to the Search-index providers on a brand-new database.
+        await MongoDBCollectionProvisioner.EnsureCollectionExistsAsync(
+            _collection, MapEnsureIndexesException, cancellationToken).ConfigureAwait(false);
         var models = new List<CreateIndexModel<BsonDocument>>
         {
             new(
@@ -869,6 +884,27 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
                 exception);
         }
     }
+
+    /// <summary>
+    /// The opt-in development path: when <see cref="MongoDBCheckpointStoreOptions.AutoCreateIndexes"/> is set,
+    /// creates the checkpoint collection (when missing) and required regular/TTL indexes on first use. Runs at
+    /// most once per store instance; a failure is not latched so a transient error does not permanently disable
+    /// the retry.
+    /// </summary>
+    private async Task EnsureIndexesIfConfiguredAsync(CancellationToken cancellationToken)
+    {
+        if (!_options.AutoCreateIndexes || Volatile.Read(ref _indexesEnsured) == 1)
+        {
+            return;
+        }
+
+        await EnsureIndexesInnerAsync(cancellationToken).ConfigureAwait(false);
+        Volatile.Write(ref _indexesEnsured, 1);
+    }
+
+    private static Exception MapEnsureIndexesException(MongoException exception) =>
+        new MongoDBPersistenceException(
+            "MongoDB Workflow Checkpoint Store index provisioning failed.", exception);
 
     /// <summary>Validates the required regular and TTL indexes without mutating MongoDB.</summary>
     public Task ValidateIndexesAsync(CancellationToken cancellationToken = default) =>
@@ -986,6 +1022,7 @@ public sealed class MongoDBCheckpointStore : JsonCheckpointStore, IAsyncDisposab
     {
         BsonDocument scope = Scope(sessionId);
         MongoDBCheckpointStoreOptions.RequireText(checkpointId, nameof(checkpointId));
+        await EnsureIndexesIfConfiguredAsync(cancellationToken).ConfigureAwait(false);
         BsonBinaryData payloadBytes = SerializePayload(payload);
         DateTimeOffset now = _clock();
         DateTimeOffset? effectiveExpiresAt = expiresAt ?? DefaultExpiresAt(now);
