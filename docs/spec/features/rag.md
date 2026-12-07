@@ -23,9 +23,17 @@ The RAG provider performs read-only retrieval from an existing knowledge collect
 the model. It does not write conversation messages, ingest source documents during agent invocation, or mutate the
 knowledge collection.
 
-Vector and hybrid retrieval MUST use a caller-provided embedding generator. Server-side automated embeddings are not
-part of the provider contract. The query-time embedding model and dimensions MUST be compatible with the vectors
-already stored in the configured knowledge collection.
+Vector and hybrid retrieval support two embedding modes.
+
+1. **Application embeddings** (required). The caller supplies an embedding generator and a dimension count. The
+   query-time model and dimensions MUST be compatible with the vectors already stored in the knowledge collection.
+   This mode is unchanged.
+2. **Atlas automated embedding** (optional per language). The caller names one Atlas-supported Voyage AI model once.
+   The provider MUST NOT require an embedding generator or a dimension count. Documents store text; Atlas generates
+   and maintains the embeddings. Searches MUST send that query text as `$vectorSearch.query.text` and MUST NOT send
+   `queryVector`. Hybrid `$rankFusion` MUST keep working: its vector input sends the same query text, and its text
+   input is unchanged. The .NET provider implements this mode. The Python provider does not yet; that difference is
+   documented and does not change the application-embedding contract.
 
 MongoDB RAG is analogous to Neo4j GraphRAG in its Agent Framework role, but it is not a graph provider. MongoDB-specific
 enrichment may use controlled aggregation stages such as `$lookup` after retrieval.
@@ -84,7 +92,7 @@ the same retrieval tool simultaneously unless duplicate retrieval behavior is ex
 
 | Option | Vector ANN | Vector ENN | Full text | Hybrid RRF |
 | --- | --- | --- | --- | --- |
-| Query embedding | Required | Required | Not used | Required |
+| Query embedding | Required for application embeddings; omitted when automated embedding is configured | Required for application embeddings; omitted when automated embedding is configured | Not used | Required for application embeddings; the vector input sends query text when automated embedding is configured |
 | Vector index | Required | Required | Not used | Required |
 | Search index | Not used | Not used | Required | Required |
 | `numCandidates` | Required/defaulted | Forbidden | Not used | Required/defaulted in vector input |
@@ -164,6 +172,20 @@ ENN uses the same Vector Search index. Exact search is a query mode, not an inde
 
 The provider MUST NOT emit `numCandidates` in this pipeline.
 
+### Automated-embedding vector pipeline
+
+When automated embedding is configured, the same ANN and ENN pipelines are used except `path` is the indexed text
+field, `queryVector` is omitted, and the query is:
+
+```javascript
+query: { text: queryText },
+model: namedModel
+```
+
+`model` is the model named at construction. It MUST be omitted only if a future caller explicitly asks to use the
+index default; this package sends the named model so index-time and query-time stay aligned. `numCandidates` and
+`exact` keep the same mutual exclusion as application embeddings.
+
 ### Full-text pipeline
 
 `$search` MUST be the first stage. The required surface supports the `text` operator, one or more configured text
@@ -197,7 +219,9 @@ a stable public schema.
 
 Initial hybrid retrieval MUST use native `$rankFusion`, not application-side score normalization. `$rankFusion` uses
 weighted reciprocal-rank fusion, de-duplicates same-collection results, and avoids comparing incomparable vector and
-text raw scores.
+text raw scores. In automated-embedding mode the vector input replaces `queryVector` with `query: { text: queryText }`
+and the same `queryText` the text input already uses. Fusion weights, candidate limits, and mandatory-filter placement
+are otherwise unchanged.
 
 ```javascript
 [

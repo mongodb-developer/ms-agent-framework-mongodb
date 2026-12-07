@@ -46,8 +46,10 @@ it does not mean the index is queryable.
 Validation MUST compare every applicable property:
 
 - index name and Search versus Vector Search type
-- indexed vector path
-- vector dimensions
+- indexed vector path, or the automated-embedding text path
+- vector dimensions when the definition is an application embedding, or `numDimensions` only when an automated
+  embedding definition pins one
+- automated-embedding `type: "autoEmbed"`, `modality: "text"`, and `model` when that mode is configured
 - vector similarity
 - required vector filter paths
 - required Search text paths/analyzers where inspectable

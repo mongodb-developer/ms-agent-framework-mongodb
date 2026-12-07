@@ -11,7 +11,8 @@ graph.
 ### Required behavior
 
 - Store user, assistant, and system text messages after a run.
-- Batch embedding requests when multiple messages are stored.
+- Batch embedding requests when multiple messages are stored. Automated-embedding mode stores text and does not call
+  an embedding generator.
 - Store one MongoDB document per message.
 - Search relevant memories before a run and inject them through the Agent Framework context-provider mechanism.
 - Search across sessions by default within the configured scope.
@@ -23,6 +24,9 @@ graph.
   conventions, preventing recursive memory ingestion.
 - Support configurable maximum results, candidate count, context prompt, index name, vector dimensions, similarity,
   and exact versus approximate search.
+- Support an optional Atlas automated-embedding mode that names one Atlas-supported model, stores message text, and
+  searches by sending query text. That mode MUST NOT require an embedding generator or a caller-supplied dimension
+  count. The .NET provider implements it. The Python provider does not yet.
 - Expose explicit index creation and validation operations.
 - Expose scoped deletion and retention operations independently from retrieval.
 - Use stable message/document identifiers so retrying a batch does not create duplicate memories.
@@ -47,16 +51,23 @@ Language-specific casing is allowed, but the logical fields must be equivalent:
 }
 ```
 
+`content_embedding` is required for application embeddings and MUST be omitted in automated-embedding mode. The
+automated index path is the text field, not the embedding field.
+
 Do not require both languages to use identical field casing in their first release if doing so would break the proven
 connector implementation. Document the physical schema for each language. Prefer a configurable schema or common
 lowercase schema before declaring cross-language collection interoperability.
 
 ### Index requirements
 
-- Default memory vector field: `content_embedding` in Python; document the .NET connector's physical field.
+- Default memory vector field: `content_embedding` in Python; the .NET application-embedding field is
+  `content_embedding`. Automated embedding indexes the text field (`content` in .NET) as `autoEmbed` and omits
+  `content_embedding`.
 - Filter fields: application, agent, user, and session identifiers.
-- Validate index existence, vector field path, dimensions, similarity where available, filter fields, and queryable
-  status.
+- Validate index existence, vector or `autoEmbed` field path, dimensions when the mode supplies them, model and
+  modality for automated embedding, similarity where available, filter fields, and queryable status. An
+  application-embedding definition MUST NOT accept an `autoEmbed` field, and an automated-embedding definition MUST
+  NOT accept a `vector` field, on the configured path.
 - Collection creation does not imply Vector Search index creation.
 - Exact search is a query option, not a separate index type.
 
