@@ -29,7 +29,29 @@ public sealed class MongoDBMemoryAutomatedEmbeddingTests
     [Fact]
     public async Task SearchSendsQueryTextAndNotAQueryVector()
     {
-        var state = new MemoryCollectionState();
+        var state = new MemoryCollectionState
+        {
+            SearchIndexes =
+            [
+                new BsonDocument
+                {
+                    { "name", "agent_framework_memory" },
+                    { "type", "vectorSearch" },
+                    { "status", "READY" },
+                    { "queryable", true },
+                    { "latestDefinition", new BsonDocument("fields", new BsonArray
+                    {
+                        new BsonDocument
+                        {
+                            { "type", "autoEmbed" },
+                            { "modality", "text" },
+                            { "path", "content" },
+                            { "model", "voyage-4-lite" },
+                        },
+                    }) },
+                },
+            ],
+        };
         var scope = new MongoDBMemoryScope(applicationId: "app", userId: "user");
         var provider = new MongoDBMemoryProvider(
             MemoryCollectionProxy.Create(state),

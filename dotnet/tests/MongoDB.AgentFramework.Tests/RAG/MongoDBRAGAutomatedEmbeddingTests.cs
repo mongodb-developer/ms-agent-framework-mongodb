@@ -8,7 +8,29 @@ public sealed class MongoDBRAGAutomatedEmbeddingTests
     [Fact]
     public async Task VectorSearchSendsQueryTextOnTheChunkField()
     {
-        var state = new RAGCollectionState();
+        var state = new RAGCollectionState
+        {
+            SearchIndexes =
+            [
+                new BsonDocument
+                {
+                    { "name", "agent_framework_rag_vector" },
+                    { "type", "vectorSearch" },
+                    { "status", "READY" },
+                    { "queryable", true },
+                    { "latestDefinition", new BsonDocument("fields", new BsonArray
+                    {
+                        new BsonDocument
+                        {
+                            { "type", "autoEmbed" },
+                            { "modality", "text" },
+                            { "path", "text" },
+                            { "model", "voyage-4" },
+                        },
+                    }) },
+                },
+            ],
+        };
         var provider = new MongoDBRAGProvider(
             RAGCollectionProxy.Create(state),
             new MongoDBAutomatedEmbedding("voyage-4"),
