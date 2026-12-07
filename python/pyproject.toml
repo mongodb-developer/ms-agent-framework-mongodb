@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.32.4,<1.33"]
+requires = ["hatchling>=1.33.0,<1.34"]
 build-backend = "hatchling.build"
 
 [project]
@@ -34,14 +34,14 @@ Source = "https://github.com/mongo/ms-agent-framework-mongodb"
 [project.optional-dependencies]
 dev = [
     "build>=1.6.1,<2",
-    "mypy>=2.3.1,<3",
-    "packaging>=26.3,<27",
+    "mypy>=2.4.1,<3",
+    "packaging>=26.4,<27",
     "pyright>=1.1.414,<2",
-    "pyyaml>=6.0.3,<7",
-    "pytest>=9.1.1,<10",
-    "pytest-asyncio>=1.4.0,<2",
+    "pyyaml>=6.0.4,<7",
+    "pytest>=9.2.0,<10",
+    "pytest-asyncio>=1.5.0,<2",
     "pytest-cov>=7.1.0,<8",
-    "ruff>=0.16.8,<1",
+    "ruff>=0.17.6,<1",
     "twine>=7.0.0,<8",
 ]
 
