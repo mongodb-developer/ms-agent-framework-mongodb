@@ -4,6 +4,7 @@
 param(
     [Parameter(Mandatory)]
     [ValidateSet(
+        'AutomatedEmbeddingQuickstart',
         'HistoryQuickstart',
         'MemoryAndRAG',
         'MongoDBDocumentLoader',

@@ -56,6 +56,7 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
 
     private readonly IMongoCollection<BsonDocument> _collection;
     private readonly IEmbeddingGenerator<string, Embedding<float>>? _embeddingGenerator;
+    private readonly MongoDBAutomatedEmbedding? _automatedEmbedding;
     private readonly MongoDBRAGProviderOptions _options;
     private readonly int _vectorDimensions;
     private readonly OwnedResource<IMongoClient>? _client;
@@ -105,6 +106,7 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
         _collection = collection ?? throw new ArgumentNullException(nameof(collection));
         _embeddingGenerator = embeddingGenerator ??
             throw new ArgumentNullException(nameof(embeddingGenerator));
+        _automatedEmbedding = null;
         _vectorDimensions = vectorDimensions;
         _logger = logger ?? NullLogger<MongoDBRAGProvider>.Instance;
     }
@@ -140,6 +142,7 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
         _collection = collection ?? throw new ArgumentNullException(nameof(collection));
         _embeddingGenerator = embeddingGenerator ??
             throw new ArgumentNullException(nameof(embeddingGenerator));
+        _automatedEmbedding = null;
         _vectorDimensions = vectorDimensions;
         _logger = logger ?? NullLogger<MongoDBRAGProvider>.Instance;
     }
@@ -268,6 +271,7 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
 
         _collection = collection ?? throw new ArgumentNullException(nameof(collection));
         _embeddingGenerator = null;
+        _automatedEmbedding = null;
         _vectorDimensions = 0;
         _logger = logger ?? NullLogger<MongoDBRAGProvider>.Instance;
     }
@@ -284,6 +288,7 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
         _options = options.Value;
         _collection = collection ?? throw new ArgumentNullException(nameof(collection));
         _embeddingGenerator = null;
+        _automatedEmbedding = null;
         _vectorDimensions = 0;
         _logger = logger ?? NullLogger<MongoDBRAGProvider>.Instance;
     }
@@ -447,8 +452,145 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
     }
 
 
+    /// <summary>
+    /// Creates an automated-embedding provider over an injected database, which remains caller-owned. Vector and
+    /// hybrid searches send query text; this overload accepts no embedding generator and no dimension count.
+    /// <paramref name="options"/> must configure <see cref="MongoDBSearchMode.VectorAnn"/>,
+    /// <see cref="MongoDBSearchMode.VectorEnn"/>, or <see cref="MongoDBSearchMode.HybridRrf"/>.
+    /// </summary>
+    public MongoDBRAGProvider(
+        IMongoDatabase database,
+        string collectionName,
+        MongoDBAutomatedEmbedding automatedEmbedding,
+        MongoDBRAGProviderOptions options,
+        ILogger<MongoDBRAGProvider>? logger = null)
+        : this(
+            (database ?? throw new ArgumentNullException(nameof(database)))
+                .GetCollection<BsonDocument>(
+                    MongoDBRAGProviderOptions.RequireText(collectionName, nameof(collectionName))),
+            automatedEmbedding,
+            options,
+            logger)
+    {
+    }
+
+    /// <summary>
+    /// Creates an automated-embedding provider over an injected collection, which remains caller-owned.
+    /// </summary>
+    /// <exception cref="MongoDBConfigurationException">
+    /// <paramref name="options"/> configures <see cref="MongoDBSearchMode.FullText"/>, which does not use embeddings.
+    /// </exception>
+    public MongoDBRAGProvider(
+        IMongoCollection<BsonDocument> collection,
+        MongoDBAutomatedEmbedding automatedEmbedding,
+        MongoDBRAGProviderOptions options,
+        ILogger<MongoDBRAGProvider>? logger = null)
+    {
+        ArgumentNullException.ThrowIfNull(automatedEmbedding);
+        ArgumentNullException.ThrowIfNull(options);
+        _options = options.Copy();
+        RequireAutomatedEmbeddingMode(_options.SearchMode);
+        _collection = collection ?? throw new ArgumentNullException(nameof(collection));
+        _embeddingGenerator = null;
+        _automatedEmbedding = automatedEmbedding;
+        _vectorDimensions = automatedEmbedding.NumDimensions ?? 0;
+        _logger = logger ?? NullLogger<MongoDBRAGProvider>.Instance;
+    }
+
+    private MongoDBRAGProvider(
+        IMongoCollection<BsonDocument> collection,
+        ValidatedOptions options,
+        MongoDBAutomatedEmbedding automatedEmbedding,
+        ILogger<MongoDBRAGProvider>? logger)
+    {
+        _options = options.Value;
+        _collection = collection ?? throw new ArgumentNullException(nameof(collection));
+        _embeddingGenerator = null;
+        _automatedEmbedding = automatedEmbedding;
+        _vectorDimensions = automatedEmbedding.NumDimensions ?? 0;
+        _logger = logger ?? NullLogger<MongoDBRAGProvider>.Instance;
+    }
+
+    /// <summary>Creates an automated-embedding provider over an injected client, which remains caller-owned.</summary>
+    public MongoDBRAGProvider(
+        IMongoClient client,
+        string databaseName,
+        string collectionName,
+        MongoDBAutomatedEmbedding automatedEmbedding,
+        MongoDBRAGProviderOptions options,
+        ILogger<MongoDBRAGProvider>? logger = null)
+        : this(
+            (client ?? throw new ArgumentNullException(nameof(client))).GetDatabase(
+                MongoDBRAGProviderOptions.RequireText(databaseName, nameof(databaseName))),
+            collectionName,
+            automatedEmbedding,
+            options,
+            logger)
+    {
+    }
+
+    /// <summary>Creates an automated-embedding provider-owned client from a connection string.</summary>
+    public MongoDBRAGProvider(
+        string connectionString,
+        string databaseName,
+        string collectionName,
+        MongoDBAutomatedEmbedding automatedEmbedding,
+        MongoDBRAGProviderOptions options,
+        ILogger<MongoDBRAGProvider>? logger = null)
+        : this(
+            ConnectAutomated(connectionString, databaseName, collectionName, automatedEmbedding, options, clientFactory: null),
+            logger)
+    {
+    }
+
+    private MongoDBRAGProvider(
+        (OwnedResource<IMongoClient> Client, IMongoCollection<BsonDocument> Collection, MongoDBRAGProviderOptions Options, MongoDBAutomatedEmbedding AutomatedEmbedding) connected,
+        ILogger<MongoDBRAGProvider>? logger)
+        : this(
+            connected.Collection,
+            new ValidatedOptions(connected.Options),
+            connected.AutomatedEmbedding,
+            logger)
+    {
+        _client = connected.Client;
+    }
+
+    private static (OwnedResource<IMongoClient> Client, IMongoCollection<BsonDocument> Collection, MongoDBRAGProviderOptions Options, MongoDBAutomatedEmbedding AutomatedEmbedding) ConnectAutomated(
+        string connectionString,
+        string databaseName,
+        string collectionName,
+        MongoDBAutomatedEmbedding automatedEmbedding,
+        MongoDBRAGProviderOptions options,
+        Func<string, IMongoClient>? clientFactory)
+    {
+        ArgumentNullException.ThrowIfNull(automatedEmbedding);
+        ArgumentNullException.ThrowIfNull(options);
+        MongoDBRAGProviderOptions snapshot = options.Copy();
+        RequireAutomatedEmbeddingMode(snapshot.SearchMode);
+        (OwnedResource<IMongoClient> client, IMongoCollection<BsonDocument> collection) =
+            ConnectClient(connectionString, databaseName, collectionName, clientFactory);
+        return (client, collection, snapshot, automatedEmbedding);
+    }
+
+    private static void RequireAutomatedEmbeddingMode(MongoDBSearchMode mode)
+    {
+        if (mode is not (MongoDBSearchMode.VectorAnn or MongoDBSearchMode.VectorEnn or MongoDBSearchMode.HybridRrf))
+        {
+            throw new MongoDBConfigurationException(
+                $"Automated embedding supports '{MongoDBSearchMode.VectorAnn}', '{MongoDBSearchMode.VectorEnn}', " +
+                $"and '{MongoDBSearchMode.HybridRrf}'; configured mode was '{mode}'. Use the constructor overload " +
+                $"that accepts only options for '{MongoDBSearchMode.FullText}'.");
+        }
+    }
+
     /// <summary>Gets whether the provider owns its MongoDB client.</summary>
     public bool OwnsClient => _client?.OwnsValue is true;
+
+    /// <summary>
+    /// Gets whether vector and hybrid searches send query text to <c>$vectorSearch</c> instead of an application
+    /// embedding. Full-text-only providers return <see langword="false"/>.
+    /// </summary>
+    public bool UsesAutomatedEmbedding => _automatedEmbedding is not null;
 
     /// <summary>
     /// The Vector Search index definition Hybrid's vector branch and <see cref="ValidateHybridSearchCapabilityAsync"/>
@@ -459,13 +601,23 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
     /// rejects that construction mode before this is ever evaluated.
     /// </summary>
     private MongoDBVectorSearchIndexDefinition VectorIndexDefinition =>
-        new(
-            _options.VectorIndexName,
-            _options.VectorFieldName,
-            _vectorDimensions,
-            similarity: null,
-            filterFieldPaths: [.. RAGFilterFieldReferences.Enumerate(_options.MandatoryFilter)
-                .Select(static reference => reference.FieldPath)]);
+        _automatedEmbedding is { } automated
+            ? new(
+                _options.VectorIndexName,
+                _options.ChunkTextFieldName,
+                automated,
+                similarity: null,
+                filterFieldPaths: VectorFilterFieldPaths)
+            : new(
+                _options.VectorIndexName,
+                _options.VectorFieldName,
+                _vectorDimensions,
+                similarity: null,
+                filterFieldPaths: VectorFilterFieldPaths);
+
+    private string[] VectorFilterFieldPaths =>
+        [.. RAGFilterFieldReferences.Enumerate(_options.MandatoryFilter)
+            .Select(static reference => reference.FieldPath)];
 
     /// <summary>
     /// The Search index definition <see cref="ValidateSearchIndexAsync"/> and Hybrid's text branch/
@@ -899,6 +1051,11 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
 
     private async Task<BsonDocument[]> BuildVectorSearchStagesAsync(string query, CancellationToken cancellationToken)
     {
+        if (_automatedEmbedding is { } automated)
+        {
+            return BuildAutomatedVectorSearchStages(query, automated);
+        }
+
         float[] vector = (await EmbedAsync([query], cancellationToken).ConfigureAwait(false))[0];
         bool exact = _options.SearchMode == MongoDBSearchMode.VectorEnn;
         int? numCandidates = exact
@@ -960,6 +1117,11 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
     /// </summary>
     private async Task<BsonDocument[]> BuildHybridSearchStagesAsync(string query, CancellationToken cancellationToken)
     {
+        if (_automatedEmbedding is { } automated)
+        {
+            return BuildAutomatedHybridStages(query, automated);
+        }
+
         float[] vector = (await EmbedAsync([query], cancellationToken).ConfigureAwait(false))[0];
         int vectorNumCandidates = _options.NumCandidates ?? MongoDBRAGProviderOptions.DefaultNumCandidates(_options.TopK);
         int vectorCandidateLimit = _options.VectorCandidateLimit ?? MongoDBRAGProviderOptions.DefaultNumCandidates(_options.TopK);
@@ -999,6 +1161,84 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
             _options.SearchIndexName,
             _options.SearchTextFieldNames,
             query,
+            textCandidateLimit,
+            searchFilter,
+            _options.VectorWeight,
+            _options.TextWeight,
+            _options.IncludeScoreDetails,
+            _options.TopK);
+    }
+
+    private BsonDocument[] BuildAutomatedVectorSearchStages(string query, MongoDBAutomatedEmbedding automated)
+    {
+        bool exact = _options.SearchMode == MongoDBSearchMode.VectorEnn;
+        int? numCandidates = exact
+            ? null
+            : _options.NumCandidates ?? MongoDBRAGProviderOptions.DefaultNumCandidates(_options.TopK);
+        BsonDocument? filter = RAGFilterTranslator.TranslateVectorFilter(_options.MandatoryFilter);
+        if (CreateRerankSpec(query) is { } rerank)
+        {
+            return RAGPipelineBuilder.BuildVectorSearchPipeline(
+                _options.VectorIndexName,
+                _options.ChunkTextFieldName,
+                query,
+                automated.Model,
+                _options.TopK,
+                exact,
+                Math.Max(numCandidates ?? 0, rerank.CandidateCount),
+                filter,
+                rerank);
+        }
+
+        return RAGPipelineBuilder.BuildVectorSearchPipeline(
+            _options.VectorIndexName,
+            _options.ChunkTextFieldName,
+            query,
+            automated.Model,
+            _options.TopK,
+            exact,
+            numCandidates,
+            filter);
+    }
+
+    private BsonDocument[] BuildAutomatedHybridStages(string query, MongoDBAutomatedEmbedding automated)
+    {
+        int vectorNumCandidates = _options.NumCandidates ?? MongoDBRAGProviderOptions.DefaultNumCandidates(_options.TopK);
+        int vectorCandidateLimit = _options.VectorCandidateLimit ?? MongoDBRAGProviderOptions.DefaultNumCandidates(_options.TopK);
+        int textCandidateLimit = _options.TextCandidateLimit ?? MongoDBRAGProviderOptions.DefaultNumCandidates(_options.TopK);
+        BsonDocument? vectorFilter = RAGFilterTranslator.TranslateVectorFilter(_options.MandatoryFilter);
+        BsonArray? searchFilter = RAGFilterTranslator.TranslateSearchFilter(_options.MandatoryFilter);
+        if (CreateRerankSpec(query) is { } rerank)
+        {
+            return RAGPipelineBuilder.BuildHybridRankFusionPipeline(
+                _options.VectorIndexName,
+                _options.ChunkTextFieldName,
+                query,
+                automated.Model,
+                vectorNumCandidates,
+                vectorCandidateLimit,
+                vectorFilter,
+                _options.SearchIndexName,
+                _options.SearchTextFieldNames,
+                textCandidateLimit,
+                searchFilter,
+                _options.VectorWeight,
+                _options.TextWeight,
+                _options.IncludeScoreDetails,
+                _options.TopK,
+                rerank);
+        }
+
+        return RAGPipelineBuilder.BuildHybridRankFusionPipeline(
+            _options.VectorIndexName,
+            _options.ChunkTextFieldName,
+            query,
+            automated.Model,
+            vectorNumCandidates,
+            vectorCandidateLimit,
+            vectorFilter,
+            _options.SearchIndexName,
+            _options.SearchTextFieldNames,
             textCandidateLimit,
             searchFilter,
             _options.VectorWeight,
@@ -1242,15 +1482,17 @@ public sealed class MongoDBRAGProvider : IAsyncDisposable
         IEnumerable<string> values,
         CancellationToken cancellationToken)
     {
-        if (_embeddingGenerator is null)
+        if (_automatedEmbedding is not null || _embeddingGenerator is null)
         {
-            // Structurally unreachable: only the FullText-only constructor family leaves this null, and that
-            // family also rejects any mode other than FullText, which SearchCoreAsync never routes through this
-            // vector embedding path. Guarded defensively so a future mode-gating regression fails loudly with an
-            // actionable message instead of a NullReferenceException.
+            // Structurally unreachable for a correctly gated constructor: FullText never embeds, and automated
+            // embedding sends query text. Guarded so a mode-gating regression fails loudly instead of throwing
+            // NullReferenceException.
             throw new MongoDBConfigurationException(
-                "An embedding generator is required for this search mode, but none was configured. Use a " +
-                "constructor overload that accepts an embedding generator and vector dimensions.");
+                _automatedEmbedding is not null
+                    ? "Automated embedding sends query text to $vectorSearch and must not call an embedding generator."
+                    : "An embedding generator is required for this search mode, but none was configured. Use a " +
+                      "constructor overload that accepts an embedding generator and vector dimensions, or an " +
+                      "automated-embedding constructor.");
         }
 
         string[] inputs = values.ToArray();

@@ -173,12 +173,19 @@ public sealed class PublicConstructorBaselineTests
         Type options = typeof(MongoDBMemoryProviderOptions);
         Type logger = typeof(ILogger<MongoDBMemoryProvider>);
 
+        Type automatedEmbedding = typeof(MongoDBAutomatedEmbedding);
+
         AssertExactSignatures(typeof(MongoDBMemoryProvider),
         [
             [database, typeof(string), embeddingGenerator, typeof(int), stateFactory, options, logger],
             [collection, embeddingGenerator, typeof(int), stateFactory, options, logger],
             [client, typeof(string), typeof(string), embeddingGenerator, typeof(int), stateFactory, options, logger],
             [typeof(string), typeof(string), typeof(string), embeddingGenerator, typeof(int), stateFactory, options, logger],
+            // Automated-embedding family: no generator and no dimensions. Additive; the four shapes above are unchanged.
+            [database, typeof(string), automatedEmbedding, stateFactory, options, logger],
+            [collection, automatedEmbedding, stateFactory, options, logger],
+            [client, typeof(string), typeof(string), automatedEmbedding, stateFactory, options, logger],
+            [typeof(string), typeof(string), typeof(string), automatedEmbedding, stateFactory, options, logger],
         ]);
     }
 
@@ -210,6 +217,11 @@ public sealed class PublicConstructorBaselineTests
             [collection, options, logger],
             [client, typeof(string), typeof(string), options, logger],
             [typeof(string), typeof(string), typeof(string), options, logger],
+            // Automated-embedding family: query text, no generator and no dimensions.
+            [database, typeof(string), typeof(MongoDBAutomatedEmbedding), options, logger],
+            [collection, typeof(MongoDBAutomatedEmbedding), options, logger],
+            [client, typeof(string), typeof(string), typeof(MongoDBAutomatedEmbedding), options, logger],
+            [typeof(string), typeof(string), typeof(string), typeof(MongoDBAutomatedEmbedding), options, logger],
         ]);
     }
 }

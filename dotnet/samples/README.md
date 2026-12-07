@@ -4,6 +4,7 @@ These projects complement the existing quickstarts under `dotnet/samples`. Each 
 
 | Sample | Feature | Writes | Cleanup |
 | --- | --- | --- | --- |
+| `AutomatedEmbeddingQuickstart` | Memory and hybrid RAG without an application embedding model | one Memory message and two knowledge chunks, plus automated-embedding indexes | retains its data and indexes |
 | `MemoryQuickstart` | semantic Memory | one scoped Memory message and explicit index ensure | retains its message, collection, and index |
 | `OnDemandRetrievalTool` | query-text-only AI tool over application-owned retrieval policy | none | none |
 | `WorkflowRetrieval` | deterministic direct retrieval inside an Agent Framework workflow step | none | none |
@@ -28,6 +29,27 @@ The sample seeds a small knowledge base, ensures its own Vector Search and Searc
 query with and without `EnableReranking` and prints both orderings -- the reranked listing carries the rerank
 score plus the preserved retrieval score. `ValidateRerankCapabilityAsync` fails fast with a clear capability
 error on an unsupported deployment.
+
+## Automated embedding quickstart
+
+Requires MongoDB Atlas, or Atlas Local with the image that supports automated embedding. Stable tags do not. Pull
+`mongodb/mongodb-atlas-local:preview` and pass the Voyage AI key to the container, not to the application:
+
+```shell
+docker run --rm -p 27017:27017 -e VOYAGE_API_KEY mongodb/mongodb-atlas-local:preview
+```
+
+If the key was issued by Voyage AI rather than Atlas, also set
+`EMBEDDING_PROVIDER_ENDPOINT=https://api.voyageai.com/v1/embeddings`. Then set `MONGODB_URI` and `MONGODB_DATABASE`
+and run:
+
+```powershell
+dotnet run --project samples\AutomatedEmbeddingQuickstart\AutomatedEmbeddingQuickstart.csproj
+```
+
+The sample stores Memory text and two knowledge chunks, ensures an `autoEmbed` vector index (and, for hybrid RAG, a
+Search index), and searches with query text. Embedding generation is asynchronous, so the sample polls until a result
+appears. `voyage-4` is the default model (`MONGODB_AUTOMATED_EMBEDDING_MODEL` overrides it).
 
 ## Memory quickstart
 

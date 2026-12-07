@@ -27,8 +27,9 @@ internal static class VectorSearchIndexEquivalence
         BsonDocument[] fields = [.. definition.GetValue("fields", new BsonArray())
             .AsBsonArray.Where(static value => value.IsBsonDocument)
             .Select(static value => value.AsBsonDocument)];
+        string expectedType = expected.IsAutomatedEmbedding ? "autoEmbed" : "vector";
         BsonDocument? vectorField = fields.FirstOrDefault(
-            field => field.GetValue("type", "") == "vector" &&
+            field => field.GetValue("type", "") == expectedType &&
                      field.GetValue("path", "").AsString == expected.VectorFieldName);
 
         var mismatches = new List<string>();
@@ -36,7 +37,37 @@ internal static class VectorSearchIndexEquivalence
         {
             mismatches.Add(
                 $"Vector Search index '{expected.IndexName}' does not map configured field " +
-                $"'{expected.VectorFieldName}' as type 'vector'.");
+                $"'{expected.VectorFieldName}' as type '{expectedType}'.");
+        }
+        else if (expected.AutomatedEmbedding is { } automated)
+        {
+            if (vectorField.GetValue("modality", "").AsString != MongoDBAutomatedEmbedding.Modality)
+            {
+                mismatches.Add(
+                    $"Vector Search index '{expected.IndexName}' field '{expected.VectorFieldName}' has " +
+                    $"modality '{vectorField.GetValue("modality", "").AsString}'; expected " +
+                    $"'{MongoDBAutomatedEmbedding.Modality}'.");
+            }
+
+            if (vectorField.GetValue("model", "").AsString != automated.Model)
+            {
+                mismatches.Add(
+                    $"Vector Search index '{expected.IndexName}' field '{expected.VectorFieldName}' has " +
+                    $"model '{vectorField.GetValue("model", "").AsString}'; expected '{automated.Model}'.");
+            }
+
+            if (automated.NumDimensions is int expectedDimensions)
+            {
+                int dimensions = vectorField.GetValue("numDimensions", 0).ToInt32();
+                if (dimensions != expectedDimensions)
+                {
+                    mismatches.Add(
+                        $"Vector Search index '{expected.IndexName}' field '{expected.VectorFieldName}' has " +
+                        $"{dimensions} dimensions; expected {expectedDimensions}.");
+                }
+            }
+
+            CompareSimilarity(expected, vectorField, mismatches);
         }
         else
         {
@@ -48,14 +79,7 @@ internal static class VectorSearchIndexEquivalence
                     $"{dimensions} dimensions; expected {expected.VectorDimensions}.");
             }
 
-            if (expected.Similarity is not null &&
-                vectorField.GetValue("similarity", "") != expected.Similarity)
-            {
-                mismatches.Add(
-                    $"Vector Search index '{expected.IndexName}' field '{expected.VectorFieldName}' has " +
-                    $"similarity '{vectorField.GetValue("similarity", "").AsString}'; expected " +
-                    $"'{expected.Similarity}'.");
-            }
+            CompareSimilarity(expected, vectorField, mismatches);
         }
 
         string[] declaredFilterPaths = [.. fields
@@ -83,6 +107,21 @@ internal static class VectorSearchIndexEquivalence
                     $"'{path}' not required by this definition.")];
 
         return new MongoDBIndexComparison(mismatches, compatibleDifferences);
+    }
+
+    private static void CompareSimilarity(
+        MongoDBVectorSearchIndexDefinition expected,
+        BsonDocument vectorField,
+        List<string> mismatches)
+    {
+        if (expected.Similarity is not null &&
+            vectorField.GetValue("similarity", "") != expected.Similarity)
+        {
+            mismatches.Add(
+                $"Vector Search index '{expected.IndexName}' field '{expected.VectorFieldName}' has " +
+                $"similarity '{vectorField.GetValue("similarity", "").AsString}'; expected " +
+                $"'{expected.Similarity}'.");
+        }
     }
 
     /// <summary>
@@ -147,18 +186,42 @@ internal static class VectorSearchIndexEquivalence
     public static BsonDocument BuildDefinition(MongoDBVectorSearchIndexDefinition definition)
     {
         ArgumentNullException.ThrowIfNull(definition);
-        var fields = new BsonArray
-        {
-            new BsonDocument
+        BsonDocument indexedField = definition.AutomatedEmbedding is { } automated
+            ? BuildAutomatedField(definition, automated)
+            : new BsonDocument
             {
                 { "type", "vector" },
                 { "path", definition.VectorFieldName },
                 { "numDimensions", definition.VectorDimensions },
                 { "similarity", definition.Similarity ?? "cosine" },
-            },
-        };
+            };
+        var fields = new BsonArray { indexedField };
         fields.AddRange(definition.FilterFieldPaths.Select(
             path => new BsonDocument { { "type", "filter" }, { "path", path } }));
         return new BsonDocument("fields", fields);
+    }
+
+    private static BsonDocument BuildAutomatedField(
+        MongoDBVectorSearchIndexDefinition definition,
+        MongoDBAutomatedEmbedding automated)
+    {
+        var field = new BsonDocument
+        {
+            { "type", "autoEmbed" },
+            { "modality", MongoDBAutomatedEmbedding.Modality },
+            { "path", definition.VectorFieldName },
+            { "model", automated.Model },
+        };
+        if (automated.NumDimensions is int dimensions)
+        {
+            field.Add("numDimensions", dimensions);
+        }
+
+        if (definition.Similarity is not null)
+        {
+            field.Add("similarity", definition.Similarity);
+        }
+
+        return field;
     }
 }

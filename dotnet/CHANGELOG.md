@@ -29,6 +29,13 @@ for full detail.
 
 ### Added
 
+- Atlas automated embedding for `MongoDBMemoryProvider` and `MongoDBRAGProvider`. Name one Atlas-supported Voyage AI
+  model (`MongoDBAutomatedEmbedding`, recommended `voyage-4`) and omit `IEmbeddingGenerator` and vector dimensions.
+  Memory stores text and does not write an embedding field; RAG vector and hybrid searches send `query.text` to
+  `$vectorSearch` (including the `$rankFusion` vector input). Index managers create and validate `autoEmbed` indexes.
+  Application-embedding constructors are unchanged. Local development uses `mongodb/mongodb-atlas-local:preview`.
+  See `samples/AutomatedEmbeddingQuickstart`. Python remains bring-your-own-embedder.
+
 - Documented the expected `InvalidOperationException` ("Only ConversationId or ChatHistoryProvider may be used")
   raised by MAF's `ChatClientAgent` when a service-managed-history chat client (the OpenAI/Azure OpenAI Responses
   client with stored output, OpenAI Conversations, Foundry agents) is combined with `MongoDBChatHistoryProvider`,
