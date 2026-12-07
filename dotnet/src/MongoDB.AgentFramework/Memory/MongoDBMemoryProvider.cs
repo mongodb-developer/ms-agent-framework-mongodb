@@ -26,8 +26,15 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         ["mongodb_memory_pending_batches"];
     private const int RetryStateVersion = 1;
 
+    /// <summary>
+    /// The canonical message-text field. Atlas automated embedding indexes this field; application embeddings are
+    /// stored separately in <see cref="MongoDBMemoryProviderOptions.VectorFieldName"/>.
+    /// </summary>
+    public const string ContentFieldName = "content";
+
     private readonly IMongoCollection<BsonDocument> _collection;
-    private readonly IEmbeddingGenerator<string, Embedding<float>> _embeddingGenerator;
+    private readonly IEmbeddingGenerator<string, Embedding<float>>? _embeddingGenerator;
+    private readonly MongoDBAutomatedEmbedding? _automatedEmbedding;
     private readonly Func<AgentSession?, State> _stateFactory;
     private readonly MongoDBMemoryProviderOptions _options;
     private readonly int _vectorDimensions;
@@ -123,20 +130,143 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
     private MongoDBMemoryProvider(
         IMongoCollection<BsonDocument> collection,
         ValidatedOptions<PreparedConfiguration> prepared,
-        IEmbeddingGenerator<string, Embedding<float>> embeddingGenerator,
+        IEmbeddingGenerator<string, Embedding<float>>? embeddingGenerator,
         int vectorDimensions,
         Func<AgentSession?, State> stateFactory,
-        ILogger<MongoDBMemoryProvider>? logger)
+        ILogger<MongoDBMemoryProvider>? logger,
+        MongoDBAutomatedEmbedding? automatedEmbedding = null)
         : base()
     {
         _options = prepared.Value.Options;
         _indexDefinition = prepared.Value.IndexDefinition;
         _collection = collection ?? throw new ArgumentNullException(nameof(collection));
-        _embeddingGenerator = embeddingGenerator ??
-            throw new ArgumentNullException(nameof(embeddingGenerator));
         _stateFactory = stateFactory ?? throw new ArgumentNullException(nameof(stateFactory));
-        _vectorDimensions = vectorDimensions;
         _logger = logger ?? NullLogger<MongoDBMemoryProvider>.Instance;
+        if (automatedEmbedding is null)
+        {
+            _embeddingGenerator = embeddingGenerator ??
+                throw new ArgumentNullException(nameof(embeddingGenerator));
+            _automatedEmbedding = null;
+            _vectorDimensions = vectorDimensions;
+        }
+        else
+        {
+            if (embeddingGenerator is not null)
+            {
+                throw new MongoDBConfigurationException(
+                    "Automated embedding does not accept an application embedding generator.");
+            }
+
+            _embeddingGenerator = null;
+            _automatedEmbedding = automatedEmbedding;
+            _vectorDimensions = automatedEmbedding.NumDimensions ?? 0;
+        }
+    }
+
+    /// <summary>
+    /// Creates an automated-embedding provider over an injected database, which remains caller-owned. Atlas
+    /// generates embeddings for <see cref="ContentFieldName"/>; this overload accepts no embedding generator and
+    /// no dimension count.
+    /// </summary>
+    public MongoDBMemoryProvider(
+        IMongoDatabase database,
+        string collectionName,
+        MongoDBAutomatedEmbedding automatedEmbedding,
+        Func<AgentSession?, State> stateFactory,
+        MongoDBMemoryProviderOptions? options = null,
+        ILogger<MongoDBMemoryProvider>? logger = null)
+        : this(
+            (database ?? throw new ArgumentNullException(nameof(database)))
+                .GetCollection<BsonDocument>(
+                    MongoDBMemoryProviderOptions.RequireText(
+                        collectionName,
+                        nameof(collectionName))),
+            automatedEmbedding,
+            stateFactory,
+            options,
+            logger)
+    {
+    }
+
+    /// <summary>
+    /// Creates an automated-embedding provider over an injected collection, which remains caller-owned.
+    /// </summary>
+    public MongoDBMemoryProvider(
+        IMongoCollection<BsonDocument> collection,
+        MongoDBAutomatedEmbedding automatedEmbedding,
+        Func<AgentSession?, State> stateFactory,
+        MongoDBMemoryProviderOptions? options = null,
+        ILogger<MongoDBMemoryProvider>? logger = null)
+        : this(
+            collection,
+            new ValidatedOptions<PreparedConfiguration>(PrepareAutomatedOptions(options, automatedEmbedding)),
+            embeddingGenerator: null,
+            vectorDimensions: 0,
+            stateFactory,
+            logger,
+            automatedEmbedding)
+    {
+    }
+
+    /// <summary>Creates an automated-embedding provider over an injected client, which remains caller-owned.</summary>
+    public MongoDBMemoryProvider(
+        IMongoClient client,
+        string databaseName,
+        string collectionName,
+        MongoDBAutomatedEmbedding automatedEmbedding,
+        Func<AgentSession?, State> stateFactory,
+        MongoDBMemoryProviderOptions? options = null,
+        ILogger<MongoDBMemoryProvider>? logger = null)
+        : this(
+            (client ?? throw new ArgumentNullException(nameof(client))).GetDatabase(
+                MongoDBMemoryProviderOptions.RequireText(databaseName, nameof(databaseName))),
+            collectionName,
+            automatedEmbedding,
+            stateFactory,
+            options,
+            logger)
+    {
+    }
+
+    /// <summary>Creates an automated-embedding provider-owned client from a connection string.</summary>
+    public MongoDBMemoryProvider(
+        string connectionString,
+        string databaseName,
+        string collectionName,
+        MongoDBAutomatedEmbedding automatedEmbedding,
+        Func<AgentSession?, State> stateFactory,
+        MongoDBMemoryProviderOptions? options = null,
+        ILogger<MongoDBMemoryProvider>? logger = null)
+        : this(
+            ConnectAutomated(
+                connectionString,
+                databaseName,
+                collectionName,
+                automatedEmbedding,
+                stateFactory,
+                options,
+                clientFactory: null),
+            stateFactory,
+            logger)
+    {
+    }
+
+    private MongoDBMemoryProvider(
+        (OwnedResource<IMongoClient> Client,
+         IMongoCollection<BsonDocument> Collection,
+         PreparedConfiguration Prepared) connected,
+        Func<AgentSession?, State> stateFactory,
+        ILogger<MongoDBMemoryProvider>? logger)
+        : this(
+            connected.Collection,
+            new ValidatedOptions<PreparedConfiguration>(connected.Prepared),
+            embeddingGenerator: null,
+            vectorDimensions: 0,
+            stateFactory,
+            logger,
+            connected.Prepared.IndexDefinition.AutomatedEmbedding)
+    {
+        _client = connected.Client;
     }
 
     /// <summary>Creates a provider over an injected client, which remains caller-owned.</summary>
@@ -310,8 +440,66 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         return new PreparedConfiguration(validated, indexDefinition);
     }
 
+    /// <summary>
+    /// The automated-embedding analogue of <see cref="PrepareOptions"/>: validates options once and derives an
+    /// <c>autoEmbed</c> index over <see cref="ContentFieldName"/> before any owned client exists.
+    /// </summary>
+    private static PreparedConfiguration PrepareAutomatedOptions(
+        MongoDBMemoryProviderOptions? options,
+        MongoDBAutomatedEmbedding automatedEmbedding)
+    {
+        ArgumentNullException.ThrowIfNull(automatedEmbedding);
+        MongoDBMemoryProviderOptions validated = (options ?? new MongoDBMemoryProviderOptions()).Copy();
+        var indexDefinition = new MongoDBVectorSearchIndexDefinition(
+            validated.IndexName,
+            ContentFieldName,
+            automatedEmbedding,
+            validated.Similarity,
+            ["application_id", "agent_id", "user_id", "session_id"]);
+        return new PreparedConfiguration(validated, indexDefinition);
+    }
+
+    private static (OwnedResource<IMongoClient> Client,
+        IMongoCollection<BsonDocument> Collection,
+        PreparedConfiguration Prepared) ConnectAutomated(
+        string connectionString,
+        string databaseName,
+        string collectionName,
+        MongoDBAutomatedEmbedding automatedEmbedding,
+        Func<AgentSession?, State> stateFactory,
+        MongoDBMemoryProviderOptions? options,
+        Func<string, IMongoClient>? clientFactory)
+    {
+        PreparedConfiguration prepared = PrepareAutomatedOptions(options, automatedEmbedding);
+        ArgumentNullException.ThrowIfNull(stateFactory);
+        string validDatabaseName = MongoDBMemoryProviderOptions.RequireText(databaseName, nameof(databaseName));
+        string validCollectionName =
+            MongoDBMemoryProviderOptions.RequireText(collectionName, nameof(collectionName));
+
+        OwnedResource<IMongoClient> client =
+            MongoClientFactory.FromConnectionString(connectionString, clientFactory);
+        try
+        {
+            IMongoCollection<BsonDocument> collection = client.Value
+                .GetDatabase(validDatabaseName)
+                .GetCollection<BsonDocument>(validCollectionName);
+            return (client, collection, prepared);
+        }
+        catch
+        {
+            client.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            throw;
+        }
+    }
+
     /// <summary>Gets whether the provider owns its MongoDB client.</summary>
     public bool OwnsClient => _client?.OwnsValue is true;
+
+    /// <summary>
+    /// Gets whether this provider stores text and searches with query text instead of an application embedding
+    /// generator.
+    /// </summary>
+    public bool UsesAutomatedEmbedding => _automatedEmbedding is not null;
 
     /// <inheritdoc />
     public override IReadOnlyList<string> StateKeys => ProviderStateKeys;
@@ -365,9 +553,11 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
             return 0;
         }
 
-        float[][] vectors = await EmbedAsync(
-            eligible.Select(static message => message.Text!),
-            cancellationToken).ConfigureAwait(false);
+        float[][]? vectors = _automatedEmbedding is null
+            ? await EmbedAsync(
+                eligible.Select(static message => message.Text!),
+                cancellationToken).ConfigureAwait(false)
+            : null;
         DateTimeOffset now = DateTimeOffset.UtcNow;
         IReadOnlyDictionary<string, string> scopeFields = scope.ToFields();
         string fingerprint = BatchFingerprint(eligible, scopeFields);
@@ -389,7 +579,10 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
                 { "created_at", now.UtcDateTime },
             };
             AddScope(document, scopeFields);
-            SetFieldPath(document, _options.VectorFieldName, new BsonArray(vectors[index]));
+            if (vectors is not null)
+            {
+                SetFieldPath(document, _options.VectorFieldName, new BsonArray(vectors[index]));
+            }
             if (!string.IsNullOrWhiteSpace(message.MessageId))
             {
                 document.Add("message_id", message.MessageId);
@@ -498,23 +691,18 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         bool useExact,
         CancellationToken cancellationToken)
     {
-        float[] vector = (await EmbedAsync([query], cancellationToken).ConfigureAwait(false))[0];
-        var vectorSearch = new BsonDocument
-        {
-            { "index", _options.IndexName },
-            { "path", _options.VectorFieldName },
-            { "queryVector", new BsonArray(vector) },
-            { "limit", limit },
-            { "filter", ScopeDocument(scope) },
-        };
-        if (useExact)
-        {
-            vectorSearch.Add("exact", true);
-        }
-        else
-        {
-            vectorSearch.Add("numCandidates", Math.Max(_options.NumCandidates, limit));
-        }
+        BsonDocument vectorSearch = _automatedEmbedding is { } automated
+            ? AutomatedEmbeddingQuery.StageBody(
+                _options.IndexName,
+                ContentFieldName,
+                query,
+                automated.Model,
+                limit,
+                useExact,
+                useExact ? null : Math.Max(_options.NumCandidates, limit),
+                ScopeDocument(scope))
+            : await ApplicationVectorSearch(query, scope, limit, useExact, cancellationToken)
+                .ConfigureAwait(false);
 
         BsonDocument[] stages =
         [
@@ -854,10 +1042,44 @@ public sealed class MongoDBMemoryProvider : AIContextProvider, IAsyncDisposable
         }
     }
 
+    private async Task<BsonDocument> ApplicationVectorSearch(
+        string query,
+        MongoDBMemoryScope scope,
+        int limit,
+        bool useExact,
+        CancellationToken cancellationToken)
+    {
+        float[] vector = (await EmbedAsync([query], cancellationToken).ConfigureAwait(false))[0];
+        var vectorSearch = new BsonDocument
+        {
+            { "index", _options.IndexName },
+            { "path", _options.VectorFieldName },
+            { "queryVector", new BsonArray(vector) },
+            { "limit", limit },
+            { "filter", ScopeDocument(scope) },
+        };
+        if (useExact)
+        {
+            vectorSearch.Add("exact", true);
+        }
+        else
+        {
+            vectorSearch.Add("numCandidates", Math.Max(_options.NumCandidates, limit));
+        }
+
+        return vectorSearch;
+    }
+
     private async Task<float[][]> EmbedAsync(
         IEnumerable<string> values,
         CancellationToken cancellationToken)
     {
+        if (_embeddingGenerator is null)
+        {
+            throw new MongoDBConfigurationException(
+                "Automated embedding stores and searches text; an application embedding generator is not used.");
+        }
+
         string[] inputs = values.ToArray();
         try
         {

@@ -92,6 +92,25 @@ Injected clients, databases, collections, and embedding generators remain
 caller-owned. Only a client created by the connection-string constructor is
 disposed by the provider.
 
+### Atlas automated embedding
+
+Name one Atlas-supported model and omit the embedding generator and dimensions.
+Memory stores `content` and does not write `content_embedding`. Searches send
+`query.text` to `$vectorSearch`. Local development needs the Atlas Local image
+that includes automated embedding, `mongodb/mongodb-atlas-local:preview`, with
+`VOYAGE_API_KEY` set on the container (not in the application):
+
+```csharp
+var automated = new MongoDBAutomatedEmbedding(MongoDBAutomatedEmbedding.RecommendedModel); // voyage-4
+await using var memory = new MongoDBMemoryProvider(
+    database,
+    "memories",
+    automated,
+    _ => new MongoDBMemoryProvider.State(new MongoDBMemoryScope(applicationId: "app", userId: "user-1")));
+```
+
+See `samples/AutomatedEmbeddingQuickstart`. Python remains bring-your-own-embedder.
+
 ### Running samples with `.env`
 
 Each runnable project under `samples` includes a source-controlled
@@ -442,6 +461,13 @@ opt-in seam validating MongoDB 8.0+ and both indexes without ever being called i
 (`MongoDBRAGProvider(database, collectionName, options, ...)`, and the matching collection/client/connection-string
 overloads) accepts no `embeddingGenerator`/`vectorDimensions` parameters at all.
 
+Automated embedding is a third constructor family
+(`MongoDBRAGProvider(database, collectionName, automatedEmbedding, options, ...)`). It supports `VectorAnn`,
+`VectorEnn`, and `HybridRrf` without an embedding generator or dimensions. The vector path is
+`ChunkTextFieldName` (default `text`); `$vectorSearch` sends `query: { text }` and the named model, never
+`queryVector`. Hybrid `$rankFusion` uses that same query text on the vector input and the existing text input.
+The application-embedding constructors are unchanged.
+
 ```csharp
 MongoDBRAGFilter filter = MongoDBRAGFilter.And(
     MongoDBRAGFilter.Equal("tenant_id", "tenant-a"),
@@ -560,6 +586,12 @@ var definition = new MongoDBVectorSearchIndexDefinition(
     vectorFieldName: "content_embedding",
     vectorDimensions: 1536,
     filterFieldPaths: ["application_id", "agent_id", "user_id", "session_id"]);
+
+var automatedDefinition = new MongoDBVectorSearchIndexDefinition(
+    indexName: "agent_framework_rag_vector",
+    textFieldName: "text",
+    automatedEmbedding: new MongoDBAutomatedEmbedding("voyage-4"),
+    filterFieldPaths: ["tenant_id"]);
 
 // Provisioner: run under a distinct, more privileged identity than the runtime provider connects with.
 await using var provisioner = new MongoDBMemoryIndexManager(client, "my_database", "memories", definition);

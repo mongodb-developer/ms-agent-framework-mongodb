@@ -140,8 +140,10 @@ public sealed class RAGSecurityTests
                     nameof(RAGPipelineBuilder.BuildHybridRankFusionPipeline)),
         ];
 
-        // The reranking overload of each entry point must hold the same guarantee as its base overload.
-        Assert.Equal(6, builders.Length);
+        // The reranking overload of each entry point, and the automated-embedding overloads, must hold the same
+        // guarantee as the application-embedding base overload: two vector, two full-text, and two hybrid builders,
+        // each with a rerank sibling, is ten public entry points.
+        Assert.Equal(10, builders.Length);
         foreach (MethodInfo builder in builders)
         {
             Assert.Contains(

@@ -3,6 +3,7 @@
     <Project Path="src/MongoDB.AgentFramework/MongoDB.AgentFramework.csproj" />
   </Folder>
   <Folder Name="/samples/">
+    <Project Path="samples/AutomatedEmbeddingQuickstart/AutomatedEmbeddingQuickstart.csproj" />
     <Project Path="samples/HistoryQuickstart/HistoryQuickstart.csproj" />
     <Project Path="samples/IncrementalIngestionQuickstart/IncrementalIngestionQuickstart.csproj" />
     <Project Path="samples/IndexManagementQuickstart/IndexManagementQuickstart.csproj" />

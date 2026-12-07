@@ -18,6 +18,13 @@ for full detail.
 
 ### Added
 
+- Atlas automated embedding for `MongoDBMemoryProvider` and `MongoDBRAGProvider`. Name one Atlas-supported Voyage AI
+  model (`MongoDBAutomatedEmbedding`, recommended `voyage-4`) and omit `IEmbeddingGenerator` and vector dimensions.
+  Memory stores text and does not write an embedding field; RAG vector and hybrid searches send `query.text` to
+  `$vectorSearch` (including the `$rankFusion` vector input). Index managers create and validate `autoEmbed` indexes.
+  Application-embedding constructors are unchanged. Local development uses `mongodb/mongodb-atlas-local:preview`.
+  See `samples/AutomatedEmbeddingQuickstart`. Python remains bring-your-own-embedder.
+
 - Native reranking for `MongoDBRAGProvider`: `MongoDBRAGProviderOptions.EnableReranking`,
   `RerankModel` (default `rerank-2.5`), and `RerankCandidateCount` append MongoDB's native `$rerank` stage
   (Atlas Native Reranking, GA on MongoDB Atlas with MongoDB 9.0+; requires Native Reranking enabled in Project

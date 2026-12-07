@@ -335,6 +335,225 @@ internal static class RAGPipelineBuilder
         return [.. stages];
     }
 
+    /// <summary>
+    /// The automated-embedding variant of
+    /// <see cref="BuildVectorSearchPipeline(string, string, float[], int, bool, int?, BsonDocument?)"/>: the stage
+    /// sends <paramref name="queryText"/> as <c>query.text</c> and does not send <c>queryVector</c>.
+    /// </summary>
+    public static BsonDocument[] BuildVectorSearchPipeline(
+        string indexName,
+        string textFieldName,
+        string queryText,
+        string embeddingModel,
+        int limit,
+        bool exact,
+        int? numCandidates,
+        BsonDocument? filter) =>
+        [
+            BuildAutomatedVectorSearchStage(
+                indexName, textFieldName, queryText, embeddingModel, limit, exact, numCandidates, filter),
+            ScoreAliasStage("vectorSearchScore"),
+        ];
+
+    /// <summary>
+    /// The automated-embedding variant of
+    /// <see cref="BuildVectorSearchPipeline(string, string, float[], int, bool, int?, BsonDocument?, RerankSpec)"/>.
+    /// </summary>
+    public static BsonDocument[] BuildVectorSearchPipeline(
+        string indexName,
+        string textFieldName,
+        string queryText,
+        string embeddingModel,
+        int limit,
+        bool exact,
+        int? numCandidates,
+        BsonDocument? filter,
+        RerankSpec rerank)
+    {
+        BsonDocument retrievalStage = BuildAutomatedVectorSearchStage(
+            indexName,
+            textFieldName,
+            queryText,
+            embeddingModel,
+            rerank.CandidateCount,
+            exact,
+            numCandidates,
+            filter);
+        BsonDocument[] tail = RerankStages(ScoreAliasStage("vectorSearchScore"), rerank);
+        return [retrievalStage, .. tail];
+    }
+
+    /// <summary>
+    /// The automated-embedding variant of
+    /// <see cref="BuildHybridRankFusionPipeline(string, string, float[], int, int, BsonDocument?, string, IReadOnlyList{string}, string, int, BsonArray?, double, double, bool, int)"/>.
+    /// The vector input sends <paramref name="queryText"/>; the text input uses the same text. No
+    /// <c>queryVector</c> is emitted.
+    /// </summary>
+    public static BsonDocument[] BuildHybridRankFusionPipeline(
+        string vectorIndexName,
+        string textFieldName,
+        string queryText,
+        string embeddingModel,
+        int vectorNumCandidates,
+        int vectorCandidateLimit,
+        BsonDocument? vectorFilter,
+        string searchIndexName,
+        IReadOnlyList<string> textFieldNames,
+        int textCandidateLimit,
+        BsonArray? searchFilter,
+        double vectorWeight,
+        double textWeight,
+        bool includeScoreDetails,
+        int limit)
+    {
+        BsonDocument vectorSearchStage = BuildAutomatedVectorSearchStage(
+            vectorIndexName,
+            textFieldName,
+            queryText,
+            embeddingModel,
+            vectorCandidateLimit,
+            exact: false,
+            vectorNumCandidates,
+            vectorFilter);
+        return FinishHybrid(
+            vectorSearchStage,
+            BuildFullTextSearchStage(searchIndexName, textFieldNames, queryText, searchFilter),
+            textCandidateLimit,
+            vectorWeight,
+            textWeight,
+            includeScoreDetails,
+            limit,
+            rerank: null);
+    }
+
+    /// <summary>
+    /// The automated-embedding hybrid variant with native reranking. The vector input still sends query text.
+    /// </summary>
+    public static BsonDocument[] BuildHybridRankFusionPipeline(
+        string vectorIndexName,
+        string textFieldName,
+        string queryText,
+        string embeddingModel,
+        int vectorNumCandidates,
+        int vectorCandidateLimit,
+        BsonDocument? vectorFilter,
+        string searchIndexName,
+        IReadOnlyList<string> textFieldNames,
+        int textCandidateLimit,
+        BsonArray? searchFilter,
+        double vectorWeight,
+        double textWeight,
+        bool includeScoreDetails,
+        int limit,
+        RerankSpec rerank)
+    {
+        BsonDocument vectorSearchStage = BuildAutomatedVectorSearchStage(
+            vectorIndexName,
+            textFieldName,
+            queryText,
+            embeddingModel,
+            vectorCandidateLimit,
+            exact: false,
+            vectorNumCandidates,
+            vectorFilter);
+        return FinishHybrid(
+            vectorSearchStage,
+            BuildFullTextSearchStage(searchIndexName, textFieldNames, queryText, searchFilter),
+            textCandidateLimit,
+            vectorWeight,
+            textWeight,
+            includeScoreDetails,
+            limit,
+            rerank);
+    }
+
+    private static BsonDocument[] FinishHybrid(
+        BsonDocument vectorSearchStage,
+        BsonDocument textSearchStage,
+        int textCandidateLimit,
+        double vectorWeight,
+        double textWeight,
+        bool includeScoreDetails,
+        int limit,
+        RerankSpec? rerank)
+    {
+        Dictionary<string, PipelineDefinition<BsonDocument, BsonDocument>> pipelines = new()
+        {
+            ["vector"] = new BsonDocument[] { vectorSearchStage },
+            ["text"] = new BsonDocument[] { textSearchStage, new BsonDocument("$limit", textCandidateLimit) },
+        };
+        Dictionary<string, double> weights = new() { ["vector"] = vectorWeight, ["text"] = textWeight };
+        var rankFusionOptions = new RankFusionOptions<BsonDocument> { ScoreDetails = includeScoreDetails };
+        PipelineStageDefinition<BsonDocument, BsonDocument> rankFusionStage =
+            PipelineStageDefinitionBuilder.RankFusion<BsonDocument, BsonDocument>(pipelines, weights, rankFusionOptions);
+
+        if (rerank is null)
+        {
+            var stages = new List<BsonDocument>
+            {
+                rankFusionStage.Render(RenderArgs).Document,
+                new BsonDocument("$limit", limit),
+                ScoreAliasStage("score"),
+            };
+            if (includeScoreDetails)
+            {
+                stages.Add(new BsonDocument(
+                    "$set",
+                    new BsonDocument(FieldPath.ReservedScoreDetailsAlias, new BsonDocument("$meta", "scoreDetails"))));
+            }
+
+            return [.. stages];
+        }
+
+        var reranked = new List<BsonDocument>
+        {
+            rankFusionStage.Render(RenderArgs).Document,
+            new BsonDocument("$limit", rerank.CandidateCount),
+        };
+        var preserve = new BsonDocument
+        {
+            { FieldPath.ReservedRetrievalScoreAlias, new BsonDocument("$meta", "score") },
+        };
+        if (includeScoreDetails)
+        {
+            preserve.Add(
+                FieldPath.ReservedScoreDetailsAlias, new BsonDocument("$meta", "scoreDetails"));
+        }
+
+        reranked.Add(new BsonDocument("$set", preserve));
+        reranked.AddRange(RerankStages(
+            retrievalScoreExpression: new BsonDocument(
+                "$getField",
+                new BsonDocument
+                {
+                    { "field", FieldPath.ReservedRetrievalScoreAlias },
+                    { "input", "$$ROOT" },
+                }),
+            rerank));
+        return [.. reranked];
+    }
+
+    private static BsonDocument BuildAutomatedVectorSearchStage(
+        string indexName,
+        string textFieldName,
+        string queryText,
+        string embeddingModel,
+        int limit,
+        bool exact,
+        int? numCandidates,
+        BsonDocument? filter) =>
+        new(
+            "$vectorSearch",
+            AutomatedEmbeddingQuery.StageBody(
+                indexName,
+                textFieldName,
+                queryText,
+                embeddingModel,
+                limit,
+                exact,
+                numCandidates,
+                filter));
+
     private static BsonDocument BuildVectorSearchStage(
         string indexName,
         string vectorFieldName,
