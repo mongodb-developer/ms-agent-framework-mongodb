@@ -1,5 +1,7 @@
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Time.Testing;
+using MongoDB.AgentFramework.Tests.Infrastructure;
 using MongoDB.Bson;
 using MongoDB.Driver;
 using MongoDB.Driver.Core.Clusters;
@@ -16,7 +18,7 @@ namespace MongoDB.AgentFramework.Tests.RAG;
 public sealed class MongoDBRAGContextProviderTests
 {
     [Fact]
-    public async Task SuppliesAttributedToolMessagesForNonEmptyResults()
+    public async Task SuppliesOneUserMessageWithOneContentPerChunk()
     {
         var state = new RAGCollectionState
         {
@@ -29,29 +31,93 @@ public sealed class MongoDBRAGContextProviderTests
                     { "_ragScore", 0.9 },
                     { "source", new BsonDocument { { "name", "Catalog" }, { "url", "https://example.test/c" } } },
                 },
+                new BsonDocument
+                {
+                    { "_id", "chunk-2" },
+                    { "text", "Gadgets ship in red." },
+                    { "_ragScore", 0.5 },
+                    { "source", new BsonDocument { { "name", "Manual" } } },
+                },
             ],
         };
         MongoDBRAGProvider provider = CreateProvider(state);
         var contextProvider = new MongoDBRAGContextProvider(provider);
 
-        AIContext context = await contextProvider.InvokingAsync(
-            new AIContextProvider.InvokingContext(
-                new StubAgent(),
-                null,
-                new AIContext { Messages = [new ChatMessage(ChatRole.User, "what color are widgets")] }),
-            default);
+        AIContext context = await InvokeAsync(contextProvider, "what color are widgets");
 
-        ChatMessage message = Assert.Single(
-            context.Messages!,
-            candidate => candidate.AdditionalProperties?.ContainsKey("_rag_id") is true);
-        Assert.Equal(ChatRole.Tool, message.Role);
-        Assert.Equal("Widgets ship in blue.", message.Text);
-        Assert.Equal("chunk-1", message.AdditionalProperties!["_rag_id"]);
-        Assert.Equal(0.9, message.AdditionalProperties!["_rag_score"]);
-        Assert.Equal("Catalog", message.AdditionalProperties!["_rag_source_name"]);
-        Assert.Equal("https://example.test/c", message.AdditionalProperties!["_rag_source_url"]);
+        ChatMessage message = RagMessage(context);
+        Assert.Equal(ChatRole.User, message.Role);
+        Assert.Equal(2, message.Contents.Count);
+        TextContent first = Assert.IsType<TextContent>(message.Contents[0]);
+        TextContent second = Assert.IsType<TextContent>(message.Contents[1]);
+        Assert.Equal("Widgets ship in blue.", first.Text);
+        Assert.Equal("Gadgets ship in red.", second.Text);
+        Assert.Equal("chunk-1", first.AdditionalProperties!["_rag_id"]);
+        Assert.Equal(0.9, first.AdditionalProperties["_rag_score"]);
+        Assert.Equal("Catalog", first.AdditionalProperties["_rag_source_name"]);
+        Assert.Equal("https://example.test/c", first.AdditionalProperties["_rag_source_url"]);
+        Assert.Equal("chunk-2", second.AdditionalProperties!["_rag_id"]);
+        Assert.Equal(0.5, second.AdditionalProperties["_rag_score"]);
         Assert.NotNull(context.Instructions);
         Assert.DoesNotContain("Widgets ship in blue.", context.Instructions);
+    }
+
+    [Fact]
+    public async Task ContextMessageSerializesWithoutBsonPayload()
+    {
+        // R-047: a context message that reaches a serializing consumer (a chat history store, a session
+        // serializer) must not carry a BsonDocument that System.Text.Json cannot write.
+        var state = new RAGCollectionState
+        {
+            Results =
+            [
+                new BsonDocument
+                {
+                    { "_id", "chunk-1" },
+                    { "text", "Widgets ship in blue." },
+                    { "_ragScore", 0.9 },
+                    { "source", new BsonDocument { { "name", "Catalog" }, { "url", "https://example.test/c" } } },
+                    { "category", "docs" },
+                },
+            ],
+        };
+        MongoDBRAGProvider provider = CreateProvider(
+            state,
+            options: new MongoDBRAGProviderOptions
+            {
+                SearchMode = MongoDBSearchMode.VectorAnn,
+                MetadataFieldNames = ["category"],
+            });
+        var contextProvider = new MongoDBRAGContextProvider(provider);
+
+        AIContext context = await InvokeAsync(contextProvider, "what color are widgets");
+
+        ChatMessage message = RagMessage(context);
+        string json = JsonSerializer.Serialize(message, AIJsonUtilities.DefaultOptions);
+        Assert.Contains("Widgets ship in blue.", json);
+        // The category metadata and raw document live on the result only; none of it may leak into the message JSON.
+        Assert.DoesNotContain("docs", json);
+        Assert.DoesNotContain("category", json);
+        Assert.DoesNotContain(
+            message.AdditionalProperties!.Values,
+            value => value is MongoDBRAGResult or BsonValue or BsonDocument);
+    }
+
+    [Fact]
+    public async Task ContextMessageIsTaggedAsGeneratedAndNotAsFrameworkExternalInput()
+    {
+        var state = new RAGCollectionState
+        {
+            Results = [new BsonDocument { { "_id", "chunk-1" }, { "text", "Widgets ship in blue." }, { "_ragScore", 0.9 } }],
+        };
+        var contextProvider = new MongoDBRAGContextProvider(CreateProvider(state));
+
+        AIContext context = await InvokeAsync(contextProvider, "what color are widgets");
+
+        ChatMessage message = RagMessage(context);
+        Assert.True((bool)message.AdditionalProperties![MongoDBRAGContextProvider.GeneratedTagKey]!);
+        // The framework stamps provider output so stores can tell it from the caller's own messages.
+        Assert.Equal(AgentRequestMessageSourceType.AIContextProvider, message.GetAgentRequestMessageSourceType());
     }
 
     [Fact]
@@ -70,7 +136,7 @@ public sealed class MongoDBRAGContextProviderTests
 
         Assert.DoesNotContain(
             context.Messages ?? [],
-            message => message.AdditionalProperties?.ContainsKey("_rag_id") is true);
+            message => message.AdditionalProperties?.ContainsKey(MongoDBRAGContextProvider.GeneratedTagKey) is true);
         Assert.Null(context.Instructions);
         Assert.Empty(state.AggregateStages);
     }
@@ -91,7 +157,7 @@ public sealed class MongoDBRAGContextProviderTests
 
         Assert.DoesNotContain(
             context.Messages ?? [],
-            message => message.AdditionalProperties?.ContainsKey("_rag_id") is true);
+            message => message.AdditionalProperties?.ContainsKey(MongoDBRAGContextProvider.GeneratedTagKey) is true);
         Assert.Null(context.Instructions);
     }
 
@@ -118,7 +184,7 @@ public sealed class MongoDBRAGContextProviderTests
 
         Assert.DoesNotContain(
             context.Messages ?? [],
-            message => message.AdditionalProperties?.ContainsKey("_rag_id") is true);
+            message => message.AdditionalProperties?.ContainsKey(MongoDBRAGContextProvider.GeneratedTagKey) is true);
     }
 
     [Fact]
@@ -137,31 +203,33 @@ public sealed class MongoDBRAGContextProviderTests
 
         Assert.DoesNotContain(
             context.Messages ?? [],
-            message => message.AdditionalProperties?.ContainsKey("_rag_id") is true);
+            message => message.AdditionalProperties?.ContainsKey(MongoDBRAGContextProvider.GeneratedTagKey) is true);
     }
 
     [Fact]
     public async Task TimeoutFailuresFailOpenToAnEmptyContext()
     {
-        var embeddings = new RecordingEmbeddingGenerator { Delay = TimeSpan.FromSeconds(5) };
+        var clock = new FakeTimeProvider();
+        var embeddings = new RecordingEmbeddingGenerator { Delay = TimeSpan.FromMinutes(5), Clock = clock };
         var options = new MongoDBRAGProviderOptions
         {
             SearchMode = MongoDBSearchMode.VectorAnn,
-            RetrievalTimeout = TimeSpan.FromMilliseconds(20),
+            RetrievalTimeout = TimeSpan.FromSeconds(30),
         };
         MongoDBRAGProvider provider = CreateProvider(new RAGCollectionState(), embeddings, options);
+        provider.TimeProvider = clock;
         var contextProvider = new MongoDBRAGContextProvider(provider);
 
-        AIContext context = await contextProvider.InvokingAsync(
+        AIContext context = await clock.RunAsync(() => contextProvider.InvokingAsync(
             new AIContextProvider.InvokingContext(
                 new StubAgent(),
                 null,
                 new AIContext { Messages = [new ChatMessage(ChatRole.User, "query")] }),
-            default);
+            default).AsTask());
 
         Assert.DoesNotContain(
             context.Messages ?? [],
-            message => message.AdditionalProperties?.ContainsKey("_rag_id") is true);
+            message => message.AdditionalProperties?.ContainsKey(MongoDBRAGContextProvider.GeneratedTagKey) is true);
     }
 
     [Fact]
@@ -286,7 +354,7 @@ public sealed class MongoDBRAGContextProviderTests
         var contextProvider = new MongoDBRAGContextProvider(
             provider,
             new MongoDBRAGContextProviderOptions { MaxRecentMessages = 1 });
-        var generatedMessage = new ChatMessage(ChatRole.Tool, "stale generated context")
+        var generatedMessage = new ChatMessage(ChatRole.User, "stale generated context")
         {
             AdditionalProperties = new AdditionalPropertiesDictionary
             {
@@ -309,7 +377,7 @@ public sealed class MongoDBRAGContextProviderTests
                 }),
             default);
 
-        // If MaxRecentMessages windowed the raw messages before role/tag filtering, the trailing generated Tool
+        // If MaxRecentMessages windowed the raw messages before role/tag filtering, the trailing generated User
         // message would be the only one kept by the window and then filtered away entirely, producing an empty
         // query and no embedding call at all. Filtering first proves "second" -- the most recent real
         // conversation message -- is what gets embedded.
@@ -317,7 +385,7 @@ public sealed class MongoDBRAGContextProviderTests
     }
 
     [Fact]
-    public async Task ContextMessagesCarryCompleteResultInformationInAdditionalProperties()
+    public async Task ContextMessagesKeepTheCompleteResultOnTheCitation()
     {
         var state = new RAGCollectionState
         {
@@ -350,13 +418,14 @@ public sealed class MongoDBRAGContextProviderTests
 
         ChatMessage message = Assert.Single(
             context.Messages!,
-            candidate => candidate.AdditionalProperties?.ContainsKey("_rag_id") is true);
-        var result = Assert.IsType<MongoDBRAGResult>(message.AdditionalProperties![MongoDBRAGContextProvider.ResultKey]);
+            candidate => candidate.AdditionalProperties?.ContainsKey(MongoDBRAGContextProvider.GeneratedTagKey) is true);
+        TextContent content = Assert.IsType<TextContent>(Assert.Single(message.Contents));
+        CitationAnnotation citation = Assert.IsType<CitationAnnotation>(Assert.Single(content.Annotations!));
+        var result = Assert.IsType<MongoDBRAGResult>(citation.RawRepresentation);
         Assert.Equal("chunk-1", result.Id);
         Assert.Equal(0.9, result.Score);
         Assert.Equal("docs", result.Metadata["category"].AsString);
         Assert.Equal("docs", result.RawDocument["category"].AsString);
-        Assert.True((bool)message.AdditionalProperties![MongoDBRAGContextProvider.GeneratedTagKey]!);
     }
 
     [Fact]
@@ -387,7 +456,7 @@ public sealed class MongoDBRAGContextProviderTests
 
         ChatMessage message = Assert.Single(
             context.Messages!,
-            candidate => candidate.AdditionalProperties?.ContainsKey("_rag_id") is true);
+            candidate => candidate.AdditionalProperties?.ContainsKey(MongoDBRAGContextProvider.GeneratedTagKey) is true);
         TextContent content = Assert.IsType<TextContent>(Assert.Single(message.Contents));
         CitationAnnotation citation = Assert.IsType<CitationAnnotation>(Assert.Single(content.Annotations!));
         // Source name/link must be visible to the model through the framework's standard citation annotation
@@ -399,6 +468,62 @@ public sealed class MongoDBRAGContextProviderTests
         var raw = Assert.IsType<MongoDBRAGResult>(citation.RawRepresentation);
         Assert.Equal("chunk-1", raw.Id);
         Assert.Equal(0.9, raw.Score);
+    }
+
+    [Fact]
+    public async Task EachChunkContentCarriesItsOwnCitation()
+    {
+        var state = new RAGCollectionState
+        {
+            Results =
+            [
+                new BsonDocument
+                {
+                    { "_id", "chunk-1" }, { "text", "Widgets ship in blue." }, { "_ragScore", 0.9 },
+                    { "source", new BsonDocument { { "name", "Catalog" }, { "url", "https://example.test/c" } } },
+                },
+                new BsonDocument
+                {
+                    { "_id", "chunk-2" }, { "text", "Gadgets ship in red." }, { "_ragScore", 0.5 },
+                    { "source", new BsonDocument { { "name", "Manual" }, { "url", "https://example.test/m" } } },
+                },
+            ],
+        };
+        var contextProvider = new MongoDBRAGContextProvider(CreateProvider(state));
+
+        AIContext context = await InvokeAsync(contextProvider, "what color are widgets");
+
+        ChatMessage message = RagMessage(context);
+        CitationAnnotation[] citations = message.Contents
+            .Cast<TextContent>()
+            .Select(content => Assert.IsType<CitationAnnotation>(Assert.Single(content.Annotations!)))
+            .ToArray();
+        Assert.Equal(["Catalog", "Manual"], citations.Select(citation => citation.Title));
+        Assert.Equal(
+            [new Uri("https://example.test/c"), new Uri("https://example.test/m")],
+            citations.Select(citation => citation.Url));
+        Assert.Equal(
+            ["chunk-1", "chunk-2"],
+            citations.Select(citation => Assert.IsType<MongoDBRAGResult>(citation.RawRepresentation).Id));
+    }
+
+    [Fact]
+    public async Task ChunkWithoutASourceHasNoCitationTitleOrUrlButKeepsItsText()
+    {
+        var state = new RAGCollectionState
+        {
+            Results = [new BsonDocument { { "_id", "chunk-1" }, { "text", "Widgets ship in blue." }, { "_ragScore", 0.9 } }],
+        };
+        var contextProvider = new MongoDBRAGContextProvider(CreateProvider(state));
+
+        AIContext context = await InvokeAsync(contextProvider, "what color are widgets");
+
+        TextContent content = Assert.IsType<TextContent>(Assert.Single(RagMessage(context).Contents));
+        Assert.Equal("Widgets ship in blue.", content.Text);
+        CitationAnnotation citation = Assert.IsType<CitationAnnotation>(Assert.Single(content.Annotations!));
+        Assert.Null(citation.Title);
+        Assert.Null(citation.Url);
+        Assert.Equal("chunk-1", content.AdditionalProperties!["_rag_id"]);
     }
 
     [Fact]
@@ -429,7 +554,7 @@ public sealed class MongoDBRAGContextProviderTests
 
         ChatMessage message = Assert.Single(
             context.Messages!,
-            candidate => candidate.AdditionalProperties?.ContainsKey("_rag_id") is true);
+            candidate => candidate.AdditionalProperties?.ContainsKey(MongoDBRAGContextProvider.GeneratedTagKey) is true);
         TextContent content = Assert.IsType<TextContent>(Assert.Single(message.Contents));
         CitationAnnotation citation = Assert.IsType<CitationAnnotation>(Assert.Single(content.Annotations!));
         Assert.Equal("Catalog", citation.Title);
@@ -466,32 +591,36 @@ public sealed class MongoDBRAGContextProviderTests
 
         ChatMessage message = Assert.Single(
             context.Messages!,
-            candidate => candidate.AdditionalProperties?.ContainsKey("_rag_id") is true);
-        Assert.Equal("chunk-1", message.AdditionalProperties!["_rag_id"]);
-        Assert.Equal(0.031, message.AdditionalProperties!["_rag_score"]);
+            candidate => candidate.AdditionalProperties?.ContainsKey(MongoDBRAGContextProvider.GeneratedTagKey) is true);
+        TextContent content = Assert.IsType<TextContent>(Assert.Single(message.Contents));
+        Assert.Equal("chunk-1", content.AdditionalProperties!["_rag_id"]);
+        Assert.Equal(0.031, content.AdditionalProperties["_rag_score"]);
         BsonDocument rankFusionStage = state.AggregateStages[0]["$rankFusion"].AsBsonDocument;
         Assert.True(rankFusionStage.Contains("input"));
     }
 
+    private static ChatMessage RagMessage(AIContext context) =>
+        Assert.Single(
+            context.Messages!,
+            candidate => candidate.AdditionalProperties?.ContainsKey(MongoDBRAGContextProvider.GeneratedTagKey) is true);
+
+    private static ValueTask<AIContext> InvokeAsync(MongoDBRAGContextProvider contextProvider, string userText) =>
+        contextProvider.InvokingAsync(
+            new AIContextProvider.InvokingContext(
+                new StubAgent(),
+                null,
+                new AIContext { Messages = [new ChatMessage(ChatRole.User, userText)] }),
+            default);
+
     private static MongoDBRAGProvider CreateProvider(
         RAGCollectionState state,
         RecordingEmbeddingGenerator? embeddings = null,
-        MongoDBRAGProviderOptions? options = null)
-    {
-        // The empty-result path now reports a missing index clearly instead of silently returning nothing
-        // (MongoDBRAGProvider.ThrowIfIndexMissingAsync); these query-construction tests legitimately return no
-        // results, so they stub a ready Vector Search index for the check to find.
-        if (state.SearchIndexes.Count == 0)
-        {
-            state.SearchIndexes.Add(RAGIndexFixtures.ValidVectorIndex());
-        }
-
-        return new(
+        MongoDBRAGProviderOptions? options = null) =>
+        new(
             RAGCollectionProxy.Create(state),
             embeddings ?? new RecordingEmbeddingGenerator(),
             3,
             options ?? new MongoDBRAGProviderOptions { SearchMode = MongoDBSearchMode.VectorAnn });
-    }
 
     private sealed class StubAgent : AIAgent
     {

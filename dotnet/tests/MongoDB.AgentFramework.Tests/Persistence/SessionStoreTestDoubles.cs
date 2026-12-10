@@ -10,7 +10,7 @@ using System.Reflection;
 
 namespace MongoDB.AgentFramework.Tests.Persistence;
 
-internal sealed class SessionCollectionState
+public sealed class SessionCollectionState
 {
     private readonly object _gate = new();
 
@@ -19,6 +19,10 @@ internal sealed class SessionCollectionState
     public List<CreateIndexModel<BsonDocument>> CreatedIndexes { get; } = [];
 
     public Exception? InsertException { get; set; }
+
+    /// <summary>When set, every fake <c>FindAsync</c> call awaits this first (given the call's token) -- used to hang
+    /// a retrieval until its deadline fires.</summary>
+    public Func<CancellationToken, Task>? FindDelay { get; set; }
 
     /// <summary>When set, every fake <c>FindOneAndUpdateAsync</c> call throws this instead of applying the
     /// update -- used to prove a non-duplicate-key <see cref="MongoException"/> during <c>SetAsync</c> is
@@ -32,12 +36,6 @@ internal sealed class SessionCollectionState
     /// </summary>
     public Exception? DeleteException { get; set; }
 
-    /// <summary>Records each <c>CreateCollectionAsync</c> call, proving a bounded once-per-instance ensure.</summary>
-    public int CreateCollectionCallCount { get; set; }
-
-    /// <summary>When set, <c>CreateCollectionAsync</c> fails with this exception.</summary>
-    public Exception? CreateCollectionException { get; set; }
-
     public T Locked<T>(Func<T> action)
     {
         lock (_gate)
@@ -47,7 +45,7 @@ internal sealed class SessionCollectionState
     }
 }
 
-internal sealed class SessionFakeMongoClientState
+public sealed class SessionFakeMongoClientState
 {
     public Exception? GetDatabaseException { get; set; }
 
@@ -60,7 +58,7 @@ internal sealed class SessionFakeMongoClientState
 /// <c>Dispose</c>), used to prove the owned client is disposed if a later validation/connection step fails
 /// during construction.
 /// </summary>
-internal class SessionFakeMongoClientProxy : DispatchProxy
+public class SessionFakeMongoClientProxy : DispatchProxy
 {
     public SessionFakeMongoClientState State { get; set; } = null!;
 
@@ -94,7 +92,7 @@ internal class SessionFakeMongoClientProxy : DispatchProxy
     }
 }
 
-internal class SessionCollectionProxy : DispatchProxy
+public class SessionCollectionProxy : DispatchProxy
 {
     public SessionCollectionState State { get; set; } = null!;
 
@@ -106,10 +104,6 @@ internal class SessionCollectionProxy : DispatchProxy
                 return BsonDocumentSerializer.Instance;
             case "get_Settings":
                 return new MongoCollectionSettings();
-            case "get_CollectionNamespace":
-                return new CollectionNamespace("test", "sessions");
-            case "get_Database":
-                return SessionFakeDatabaseProxy.Create(State);
             case "get_Indexes":
                 var manager = DispatchProxy.Create<IMongoIndexManager<BsonDocument>, SessionIndexManagerProxy>();
                 ((SessionIndexManagerProxy)(object)manager).State = State;
@@ -134,8 +128,14 @@ internal class SessionCollectionProxy : DispatchProxy
         return collection;
     }
 
-    private Task<IAsyncCursor<BsonDocument>> FindAsync(object?[] args)
+    private async Task<IAsyncCursor<BsonDocument>> FindAsync(object?[] args)
     {
+        var cancellationToken = args.Length > 2 && args[2] is CancellationToken token ? token : default;
+        if (State.FindDelay is { } delay)
+        {
+            await delay(cancellationToken).ConfigureAwait(false);
+        }
+
         BsonDocument filter = Render((FilterDefinition<BsonDocument>)args[0]!);
         var options = (FindOptions<BsonDocument, BsonDocument>)args[1]!;
         IEnumerable<BsonDocument> values = State.Locked(() =>
@@ -157,7 +157,7 @@ internal class SessionCollectionProxy : DispatchProxy
             values = values.Take(limit);
         }
 
-        return Task.FromResult<IAsyncCursor<BsonDocument>>(new SessionCursor(values.ToArray()));
+        return new SessionCursor(values.ToArray());
     }
 
     private Task<BsonDocument?> FindOneAndUpdateAsync(object?[] args)
@@ -344,7 +344,7 @@ internal class SessionCollectionProxy : DispatchProxy
     }
 }
 
-internal class SessionIndexManagerProxy : DispatchProxy
+public class SessionIndexManagerProxy : DispatchProxy
 {
     public SessionCollectionState State { get; set; } = null!;
 
@@ -414,33 +414,4 @@ internal sealed class SessionDeleteResult(long count) : DeleteResult
     public override bool IsAcknowledged => true;
 
     public override long DeletedCount => count;
-}
-
-/// <summary>
-/// Fakes <see cref="IMongoDatabase.CreateCollectionAsync"/> only, used by the opt-in auto-index/Ensure paths that
-/// provision the backing collection before creating indexes.
-/// </summary>
-internal class SessionFakeDatabaseProxy : DispatchProxy
-{
-    public SessionCollectionState State { get; set; } = null!;
-
-    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
-    {
-        if (targetMethod!.Name == "CreateCollectionAsync")
-        {
-            State.CreateCollectionCallCount++;
-            return State.CreateCollectionException is not null
-                ? Task.FromException(State.CreateCollectionException)
-                : Task.CompletedTask;
-        }
-
-        throw new NotSupportedException($"Unexpected database call: {targetMethod}");
-    }
-
-    public static IMongoDatabase Create(SessionCollectionState state)
-    {
-        var database = DispatchProxy.Create<IMongoDatabase, SessionFakeDatabaseProxy>();
-        ((SessionFakeDatabaseProxy)(object)database).State = state;
-        return database;
-    }
 }

@@ -1,5 +1,8 @@
 using Microsoft.Agents.AI.Workflows;
 using Microsoft.Agents.AI.Workflows.Checkpointing;
+using Microsoft.Extensions.Time.Testing;
+using MongoDB.AgentFramework.Internal;
+using MongoDB.AgentFramework.Tests.Infrastructure;
 using MongoDB.Bson;
 using MongoDB.Bson.Serialization;
 using MongoDB.Bson.Serialization.Serializers;
@@ -297,7 +300,7 @@ public sealed class MongoDBCheckpointStoreBehaviorTests
         // CheckpointManager.CreateJson accepts MongoDBCheckpointStore as an ICheckpointStore<JsonElement> --
         // real proof the store satisfies the framework's own manager factory. CheckpointManager.GetLatestCheckpointAsync
         // itself is intentionally NOT called here: it was added to the framework after this package's verified
-        // floor (present on some intermediate versions, absent at the 1.13.0 floor and again by 1.28.0 -- see
+        // floor (present at 1.16.0, absent at 1.13.0 -- see
         // docs/development/persistence/dotnet-checkpoint-contract-research.md), unlike the three JsonCheckpointStore
         // abstract hooks this store overrides, which are identical across the whole verified range. "Latest" is
         // instead computed the same way that convenience method itself is documented to: the last entry of
@@ -397,6 +400,23 @@ public sealed class MongoDBCheckpointStoreBehaviorTests
 
         MongoDBCheckpointPage page = await store.ListCheckpointsAsync("session-interleave", limit: 10);
         Assert.Equal(["writer-a", "writer-b"], page.Items.Select(item => item.CheckpointId));
+    }
+
+    [Fact]
+    public async Task ClientSideStandaloneNotSupportedExceptionBecomesACapabilityException()
+    {
+        var state = new CheckpointCollectionState
+        {
+            TransactionsUnsupportedException =
+                new NotSupportedException("Standalone servers do not support transactions."),
+        };
+        var store = CreateStore(state);
+
+        MongoDBCapabilityException exception = await Assert.ThrowsAsync<MongoDBCapabilityException>(() =>
+            store.SaveCheckpointAsync("session-x", "cp-1", JsonSerializer.SerializeToElement("value")));
+
+        Assert.IsType<NotSupportedException>(exception.InnerException);
+        Assert.Empty(state.Documents);
     }
 
     [Fact]
@@ -608,6 +628,21 @@ public sealed class MongoDBCheckpointStoreBehaviorTests
     }
 
     [Fact]
+    public async Task ADriverTimeoutIsReportedAsAPersistenceOrRetrievalFailure()
+    {
+        var state = new CheckpointCollectionState { FindException = new TimeoutException("server selection") };
+        var store = CreateStore(state);
+
+        MongoDBRetrievalException load = await Assert.ThrowsAsync<MongoDBRetrievalException>(
+            () => store.LoadCheckpointAsync("session-x", "cp-1"));
+        Assert.IsType<TimeoutException>(load.InnerException);
+
+        MongoDBPersistenceException save = await Assert.ThrowsAsync<MongoDBPersistenceException>(
+            () => store.SaveCheckpointAsync("session-x", "cp-1", JsonSerializer.SerializeToElement("value")));
+        Assert.IsType<TimeoutException>(save.InnerException);
+    }
+
+    [Fact]
     public async Task ListCheckpointsAsyncWrapsAGenericDriverFailureAsRetrievalException()
     {
         var state = new CheckpointCollectionState
@@ -654,13 +689,15 @@ public sealed class MongoDBCheckpointStoreBehaviorTests
         {
             FindDelay = async token => await Task.Delay(Timeout.InfiniteTimeSpan, token),
         };
-        var store = CreateStore(state, persistenceTimeout: TimeSpan.FromMilliseconds(20));
+        var store = CreateStore(state, persistenceTimeout: TimeSpan.FromSeconds(30));
+        var clock = new FakeTimeProvider();
+        store.TimeProvider = clock;
 
         // JsonCheckpointStore.CreateCheckpointAsync -- the actual framework hook -- accepts no
         // CancellationToken parameter at all; this proves PersistenceTimeout is still enforced purely from
         // configuration, not merely when a caller happens to pass a token through the richer facade.
-        await Assert.ThrowsAsync<MongoDBTimeoutException>(() =>
-            store.CreateCheckpointAsync("session-timeout", JsonSerializer.SerializeToElement("value")).AsTask());
+        await Assert.ThrowsAsync<MongoDBTimeoutException>(() => clock.RunAsync(() =>
+            store.CreateCheckpointAsync("session-timeout", JsonSerializer.SerializeToElement("value")).AsTask()));
     }
 
     [Fact]
@@ -674,11 +711,16 @@ public sealed class MongoDBCheckpointStoreBehaviorTests
         {
             WorkflowId = "workflow",
             ContinuationTokenSigningKey = CheckpointStoreTestSigningKey.Bytes,
-            RetrievalTimeout = TimeSpan.FromMilliseconds(20),
+            RetrievalTimeout = TimeSpan.FromSeconds(30),
         };
-        var store = new MongoDBCheckpointStore(CheckpointCollectionProxy.Create(state), options);
+        var clock = new FakeTimeProvider();
+        var store = new MongoDBCheckpointStore(CheckpointCollectionProxy.Create(state), options)
+        {
+            TimeProvider = clock,
+        };
 
-        await Assert.ThrowsAsync<MongoDBTimeoutException>(() => store.LoadCheckpointAsync("session-x", "cp-1"));
+        await Assert.ThrowsAsync<MongoDBTimeoutException>(
+            () => clock.RunAsync(() => store.LoadCheckpointAsync("session-x", "cp-1")));
     }
 
     // ---------------------------------------------------------------------------------------------------
@@ -696,24 +738,29 @@ public sealed class MongoDBCheckpointStoreBehaviorTests
         await store.SaveCheckpointAsync("session-index-timeout", "cp-1", payload);
         await store.SaveCheckpointAsync("session-index-timeout", "cp-2", payload);
 
-        // Every fake FindAsync call (the upper-bound snapshot lookup, then each page) delays 40ms.
-        // RetrieveIndexAsync issues at least two such calls for these two checkpoints (the upper-bound lookup,
-        // then one page). Each *individual* 40ms delay would comfortably fit inside a fresh 60ms budget if the
-        // deadline were (incorrectly) reset per call/page; only a single deadline shared across the whole
-        // operation makes their combined ~80ms elapsed time exceed the 60ms RetrievalTimeout and throw.
-        state.FindDelay = async token => await Task.Delay(TimeSpan.FromMilliseconds(40), token);
+        // Every fake FindAsync call (the upper-bound snapshot lookup, then each page) delays 200 ms of virtual
+        // time. RetrieveIndexAsync issues at least two such calls for these two checkpoints (the upper-bound
+        // lookup, then one page). Each *individual* 200 ms delay fits inside a fresh 300 ms budget if the deadline
+        // were (incorrectly) reset per call/page; only a single deadline shared across the whole operation makes
+        // their combined 400 ms exceed the 300 ms RetrievalTimeout and throw.
+        var clock = new FakeTimeProvider();
+        state.FindDelay = token => clock.DelayAsync(TimeSpan.FromMilliseconds(200), token);
         var options = new MongoDBCheckpointStoreOptions
         {
             WorkflowId = "workflow",
             ContinuationTokenSigningKey = CheckpointStoreTestSigningKey.Bytes,
-            RetrievalTimeout = TimeSpan.FromMilliseconds(60),
+            RetrievalTimeout = TimeSpan.FromMilliseconds(300),
         };
-        var timeoutStore = new MongoDBCheckpointStore(CheckpointCollectionProxy.Create(state), options);
+        var timeoutStore = new MongoDBCheckpointStore(CheckpointCollectionProxy.Create(state), options)
+        {
+            TimeProvider = clock,
+        };
 
         // JsonCheckpointStore.RetrieveIndexAsync -- the actual framework hook -- accepts no CancellationToken
         // at all, proving the single overall deadline is enforced purely from configuration.
-        await Assert.ThrowsAsync<MongoDBTimeoutException>(() =>
-            timeoutStore.RetrieveIndexAsync("session-index-timeout").AsTask());
+        await Assert.ThrowsAsync<MongoDBTimeoutException>(() => clock.RunAsync(
+            () => timeoutStore.RetrieveIndexAsync("session-index-timeout").AsTask(),
+            step: TimeSpan.FromMilliseconds(50)));
     }
 
     [Fact]

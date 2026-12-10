@@ -29,24 +29,28 @@ public sealed record MongoDBChatHistoryProviderOptions
     /// <summary>Gets the optional complete retrieval deadline.</summary>
     public TimeSpan? RetrievalTimeout { get; init; }
 
-    /// <summary>Gets the optional complete persistence deadline.</summary>
+    /// <summary>
+    /// Gets the optional complete persistence deadline for a save or clear. It defaults to none; set one where a save or
+    /// clear could wait, for example on a replica set that cannot reach a majority for the transaction's majority write
+    /// concern.
+    /// </summary>
     public TimeSpan? PersistenceTimeout { get; init; }
 
     /// <summary>Gets the base-provider filter applied to loaded history.</summary>
     public Func<IEnumerable<ChatMessage>, IEnumerable<ChatMessage>>? ProvideOutputMessageFilter { get; init; }
 
-    /// <summary>Gets the base-provider filter applied to request messages before storage.</summary>
+    /// <summary>
+    /// Gets the base-provider filter applied to request messages before storage. When <see langword="null"/>, only
+    /// messages whose source type is <c>External</c> are stored. Any other source type is left out: messages
+    /// injected by AI context providers (RAG chunks, recalled memories), messages replayed from history, and
+    /// messages stamped with a custom source type. A filter set here replaces that default; use
+    /// <c>static messages => messages</c> to store everything. Direct <c>SaveMessagesAsync</c> calls are not
+    /// filtered.
+    /// </summary>
     public Func<IEnumerable<ChatMessage>, IEnumerable<ChatMessage>>? StoreInputRequestMessageFilter { get; init; }
 
     /// <summary>Gets the base-provider filter applied to response messages before storage.</summary>
     public Func<IEnumerable<ChatMessage>, IEnumerable<ChatMessage>>? StoreInputResponseMessageFilter { get; init; }
-
-    /// <summary>
-    /// Gets whether the provider creates its required regular/TTL indexes automatically on first use, for
-    /// development. Defaults to <see langword="false"/>: production deployments should keep index provisioning an
-    /// explicit, separately privileged operation via <see cref="MongoDBChatHistoryProvider.EnsureIndexesAsync"/>.
-    /// </summary>
-    public bool AutoCreateIndexes { get; init; }
 
     /// <summary>Validates configuration without contacting MongoDB.</summary>
     public void Validate()

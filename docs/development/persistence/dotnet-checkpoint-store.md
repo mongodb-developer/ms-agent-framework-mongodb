@@ -1,5 +1,9 @@
 # .NET Workflow Checkpoint Store implementation
 
+> **Dated (2026-12-02):** this page describes the Agent Framework 1.13.0 floor, the `[1.13.0, 1.17.0)` range
+> and the runtime version gate. Floors are now minimum-only on 1.28.0 and the gate was removed (L-021 to L-023 in
+> the [decision log](../../worklog.md); [`dotnet/AGENTS.md`](../../../dotnet/AGENTS.md)). Kept as background.
+
 This guide describes implementation-map slice 18. The normative requirements
 are [Workflow Checkpoint Store](../../spec/features/persistence.md) and
 [interfaces](../../spec/interfaces.md). ADRs
@@ -109,10 +113,13 @@ before opening a transaction, so a purely idempotent retry -- the common case
   content.
 - This design requires a deployment that supports multi-document
   transactions (a replica set, sharded cluster, or `mongos`). A standalone
-  `mongod` rejects transaction usage with a recognizable server error (code
-  20, "Transaction numbers..."); the store detects this precisely and throws
-  `MongoDBCapabilityException` rather than silently claiming an ordering
-  guarantee the deployment cannot provide, and no checkpoint is written.
+  `mongod` rejects transaction usage either client-side, with the driver's
+  `NotSupportedException` ("Standalone servers do not support transactions")
+  once the topology is known, or with a server error (code 20, "Transaction
+  numbers..."); the shared `MongoDBTransactionSupport` helper recognizes both
+  (R-051) and the store throws `MongoDBCapabilityException` rather than
+  silently claiming an ordering guarantee the deployment cannot provide, and
+  no checkpoint is written.
 
 Monotonic `sequence` allocation is independent of wall-clock timestamps:
 `GetLatestCheckpointAsync` and `RetrieveIndexAsync`'s ordering are always
