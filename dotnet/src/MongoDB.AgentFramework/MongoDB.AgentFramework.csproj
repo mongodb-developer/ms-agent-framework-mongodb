@@ -130,7 +130,7 @@
       an NU1605 package downgrade error when the matrix pins that bound. Verified stable at both compatibility-matrix
       bounds (1.13.0 and 1.28.0); see docs/development/release/dotnet-agent-framework-compatibility-matrix.md.
     -->
-    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="[10.0.13,11.0.0)" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="[10.0.16, 11.0.0)" />
     <PackageReference Include="MongoDB.Driver" Version="[3.10.0,4.0.0)" />
   </ItemGroup>
 
