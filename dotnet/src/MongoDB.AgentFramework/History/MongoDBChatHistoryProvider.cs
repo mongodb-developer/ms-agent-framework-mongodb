@@ -3,7 +3,6 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using MongoDB.AgentFramework.Internal;
-using MongoDB.AgentFramework.Internal.IndexManagement;
 using MongoDB.AgentFramework.Internal.Observability;
 using MongoDB.Bson;
 using MongoDB.Bson.IO;
@@ -25,8 +24,16 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
     public const int FrameworkSerializationVersion = 1;
 
     private const int RetryStateVersion = 2;
+
+    // Messages that AI context providers inject (RAG chunks, recalled memories) or that were replayed from history
+    // are not part of the conversation, so by default only the caller's own request messages are stored.
+    private static readonly Func<IEnumerable<ChatMessage>, IEnumerable<ChatMessage>> ExternalMessagesOnly =
+        static messages => messages.Where(
+            static message => message.GetAgentRequestMessageSourceType() == AgentRequestMessageSourceType.External);
+
     private static readonly IReadOnlyList<string> ProviderStateKeys =
         ["mongodb_history_pending_batches"];
+
     private readonly IMongoCollection<BsonDocument> _collection;
     private readonly MongoDBChatHistoryProviderOptions _options;
     private readonly OwnedResource<IMongoClient>? _client;
@@ -34,7 +41,6 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
     private readonly object _retryLock = new();
     private readonly RetryState _directRetryState = new();
     private readonly HashSet<string> _activeRetryAttempts = [];
-    private int _indexesEnsured;
 
     /// <summary>Creates a provider over an injected collection, which remains caller-owned.</summary>
     /// <remarks>
@@ -76,7 +82,7 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         ILogger<MongoDBChatHistoryProvider>? logger)
         : base(
             options.Value.ProvideOutputMessageFilter,
-            options.Value.StoreInputRequestMessageFilter,
+            options.Value.StoreInputRequestMessageFilter ?? ExternalMessagesOnly,
             options.Value.StoreInputResponseMessageFilter)
     {
         _options = options.Value;
@@ -276,7 +282,6 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
     {
         BsonDocument scope = SessionScope(sessionId);
         cancellationToken.ThrowIfCancellationRequested();
-        await EnsureIndexesIfConfiguredAsync(cancellationToken).ConfigureAwait(false);
         return await WithDeadlineAsync(
             async token =>
             {
@@ -360,7 +365,6 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(messages);
-        await EnsureIndexesIfConfiguredAsync(cancellationToken).ConfigureAwait(false);
         BsonDocument scope = SessionScope(sessionId);
         cancellationToken.ThrowIfCancellationRequested();
         ChatMessage[] batch = messages.ToArray();
@@ -632,10 +636,6 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        // Regular-index CreateManyAsync auto-creates a missing collection, but ensure it explicitly so the
-        // first-use path behaves identically to the Search-index providers on a brand-new database.
-        await MongoDBCollectionProvisioner.EnsureCollectionExistsAsync(
-            _collection, MapEnsureIndexesException, cancellationToken).ConfigureAwait(false);
         var scopeKeys = new BsonDocument
         {
             { "scope_discriminator", 1 },
@@ -697,26 +697,6 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
                 exception);
         }
     }
-
-    /// <summary>
-    /// The opt-in development path: when <see cref="MongoDBChatHistoryProviderOptions.AutoCreateIndexes"/> is
-    /// set, creates the History collection (when missing) and required regular/TTL indexes on first use. Runs at
-    /// most once per provider instance; a failure is not latched so a transient error does not permanently
-    /// disable the retry.
-    /// </summary>
-    private async Task EnsureIndexesIfConfiguredAsync(CancellationToken cancellationToken)
-    {
-        if (!_options.AutoCreateIndexes || Volatile.Read(ref _indexesEnsured) == 1)
-        {
-            return;
-        }
-
-        await EnsureIndexesInnerAsync(cancellationToken).ConfigureAwait(false);
-        Volatile.Write(ref _indexesEnsured, 1);
-    }
-
-    private static Exception MapEnsureIndexesException(MongoException exception) =>
-        new MongoDBPersistenceException("MongoDB History index provisioning failed.", exception);
 
     /// <summary>Validates required regular indexes without mutating MongoDB.</summary>
     public Task ValidateIndexesAsync(CancellationToken cancellationToken = default) =>
@@ -973,7 +953,9 @@ public sealed class MongoDBChatHistoryProvider : ChatHistoryProvider, IAsyncDisp
                 AgentAbstractionsJsonUtilities.DefaultOptions);
             return BsonDocument.Parse(json);
         }
-        catch (Exception exception) when (exception is JsonException or FormatException)
+        catch (Exception exception) when (
+            exception is JsonException or FormatException or InvalidCastException or NotSupportedException
+                or InvalidOperationException)
         {
             throw new MongoDBMappingException(
                 "Agent Framework ChatMessage could not be serialized losslessly.",
