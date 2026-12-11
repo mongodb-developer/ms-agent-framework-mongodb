@@ -1,4 +1,5 @@
 using Microsoft.Extensions.AI;
+using MongoDB.AgentFramework.Internal;
 using MongoDB.Bson;
 using MongoDB.Bson.Serialization;
 using MongoDB.Bson.Serialization.Serializers;
@@ -18,6 +19,9 @@ internal sealed class RecordingEmbeddingGenerator :
 
     public TimeSpan Delay { get; set; }
 
+    /// <summary>The clock <see cref="Delay"/> is measured on; null means the real clock.</summary>
+    public TimeProvider? Clock { get; set; }
+
     public async Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
         IEnumerable<string> values,
         EmbeddingGenerationOptions? options = null,
@@ -31,7 +35,7 @@ internal sealed class RecordingEmbeddingGenerator :
 
         if (Delay > TimeSpan.Zero)
         {
-            await Task.Delay(Delay, cancellationToken);
+            await (Clock ?? TimeProvider.System).DelayAsync(Delay, cancellationToken);
         }
 
         string[] inputs = values.ToArray();
@@ -50,7 +54,7 @@ internal sealed class RecordingEmbeddingGenerator :
     }
 }
 
-internal sealed class MemoryCollectionState
+public sealed class MemoryCollectionState
 {
     private readonly object _attemptLock = new();
 
@@ -107,12 +111,6 @@ internal sealed class MemoryCollectionState
 
     public int ListCallCount { get; set; }
 
-    /// <summary>Records each <c>CreateCollectionAsync</c> call, proving a bounded once-per-instance ensure.</summary>
-    public int CreateCollectionCallCount { get; set; }
-
-    /// <summary>When set, <c>CreateCollectionAsync</c> fails with this exception.</summary>
-    public Exception? CreateCollectionException { get; set; }
-
     public void CaptureAttempt(BsonDocument[] documents)
     {
         lock (_attemptLock)
@@ -130,7 +128,7 @@ internal sealed class MemoryCollectionState
     }
 }
 
-internal class MemoryCollectionProxy : DispatchProxy
+public class MemoryCollectionProxy : DispatchProxy
 {
     public MemoryCollectionState State { get; set; } = null!;
 
@@ -145,16 +143,6 @@ internal class MemoryCollectionProxy : DispatchProxy
         if (method == "get_Settings")
         {
             return new MongoCollectionSettings();
-        }
-
-        if (method == "get_CollectionNamespace")
-        {
-            return new CollectionNamespace("test", "memories");
-        }
-
-        if (method == "get_Database")
-        {
-            return MemoryFakeDatabaseProxy.Create(State);
         }
 
         if (method == "get_SearchIndexes")
@@ -250,7 +238,7 @@ internal class MemoryCollectionProxy : DispatchProxy
     }
 }
 
-internal class SearchIndexManagerProxy : DispatchProxy
+public class SearchIndexManagerProxy : DispatchProxy
 {
     public MemoryCollectionState State { get; set; } = null!;
 
@@ -340,7 +328,7 @@ internal class SearchIndexManagerProxy : DispatchProxy
 /// prove a validation failure never even invokes the client factory -- a strictly stronger assertion than proving
 /// a later step disposes an already-created client.
 /// </summary>
-internal sealed class FakeMongoClientState
+public sealed class FakeMongoClientState
 {
     public Exception? GetDatabaseException { get; set; }
 
@@ -354,7 +342,7 @@ internal sealed class FakeMongoClientState
 /// <see cref="DispatchProxy"/> only needs to handle the specific members exercised by production code
 /// (<c>GetDatabase</c> and <c>Dispose</c>); every other member is intentionally unsupported.
 /// </summary>
-internal class FakeMongoClientProxy : DispatchProxy
+public class FakeMongoClientProxy : DispatchProxy
 {
     public FakeMongoClientState State { get; set; } = null!;
 
@@ -395,7 +383,7 @@ internal class FakeMongoClientProxy : DispatchProxy
 }
 
 /// <summary>Backing state for <see cref="FakeMongoDatabaseProxy"/>: the collection <c>GetCollection</c> returns.</summary>
-internal sealed class FakeMongoDatabaseState
+public sealed class FakeMongoDatabaseState
 {
     public IMongoCollection<BsonDocument>? Collection { get; set; }
 }
@@ -407,7 +395,7 @@ internal sealed class FakeMongoDatabaseState
 /// through in tests that need to prove a validation failure occurs before the client factory is ever invoked --
 /// not merely before a later step throws.
 /// </summary>
-internal class FakeMongoDatabaseProxy : DispatchProxy
+public class FakeMongoDatabaseProxy : DispatchProxy
 {
     public FakeMongoDatabaseState State { get; set; } = null!;
 
@@ -534,34 +522,5 @@ internal static class MemoryIndexFixtures
             { "queryable", queryable },
             { "latestDefinition", new BsonDocument("fields", fields) },
         };
-    }
-}
-
-/// <summary>
-/// Fakes <see cref="IMongoDatabase.CreateCollectionAsync"/> only, used by the opt-in auto-index/Ensure paths that
-/// provision the backing collection before creating the Vector Search index.
-/// </summary>
-internal class MemoryFakeDatabaseProxy : DispatchProxy
-{
-    public MemoryCollectionState State { get; set; } = null!;
-
-    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
-    {
-        if (targetMethod!.Name == "CreateCollectionAsync")
-        {
-            State.CreateCollectionCallCount++;
-            return State.CreateCollectionException is not null
-                ? Task.FromException(State.CreateCollectionException)
-                : Task.CompletedTask;
-        }
-
-        throw new NotSupportedException($"Unexpected database call: {targetMethod}");
-    }
-
-    public static IMongoDatabase Create(MemoryCollectionState state)
-    {
-        var database = DispatchProxy.Create<IMongoDatabase, MemoryFakeDatabaseProxy>();
-        ((MemoryFakeDatabaseProxy)(object)database).State = state;
-        return database;
     }
 }

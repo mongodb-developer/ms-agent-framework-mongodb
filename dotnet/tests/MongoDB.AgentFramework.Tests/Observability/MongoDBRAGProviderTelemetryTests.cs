@@ -1,5 +1,7 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
 using MongoDB.AgentFramework.Internal.Observability;
+using MongoDB.AgentFramework.Tests.Infrastructure;
 using MongoDB.AgentFramework.Tests.RAG;
 using MongoDB.Bson;
 using MongoDB.Driver;
@@ -137,17 +139,19 @@ public sealed class MongoDBRAGProviderTelemetryTests
         // token is never cancelled here): telemetry must observe the already-translated MongoDBTimeoutException
         // rather than the raw deadline-driven OperationCanceledException.
         var state = new RAGCollectionState();
-        var embeddings = new RecordingEmbeddingGenerator { Delay = TimeSpan.FromSeconds(30) };
+        var clock = new FakeTimeProvider();
+        var embeddings = new RecordingEmbeddingGenerator { Delay = TimeSpan.FromMinutes(5), Clock = clock };
         var options = new MongoDBRAGProviderOptions
         {
             SearchMode = MongoDBSearchMode.VectorAnn,
-            RetrievalTimeout = TimeSpan.FromMilliseconds(20),
+            RetrievalTimeout = TimeSpan.FromSeconds(30),
         };
         using var activities = new ActivityCapture(MongoDBTelemetry.ActivitySourceName);
         using var scope = new TelemetryTestScope();
         MongoDBRAGProvider provider = CreateProvider(state, embeddings, options);
+        provider.TimeProvider = clock;
 
-        await Assert.ThrowsAsync<MongoDBTimeoutException>(() => provider.SearchAsync("query"));
+        await Assert.ThrowsAsync<MongoDBTimeoutException>(() => clock.RunAsync(() => provider.SearchAsync("query")));
 
         Activity activity = Assert.Single(activities.StoppedUnder(scope));
         Assert.Equal(MongoDBTelemetryOutcome.Failed, activity.GetTagItem("outcome"));
@@ -178,41 +182,22 @@ public sealed class MongoDBRAGProviderTelemetryTests
         RAGCollectionState state,
         RecordingEmbeddingGenerator? embeddings = null,
         MongoDBRAGProviderOptions? options = null,
-        ILogger<MongoDBRAGProvider>? logger = null)
-    {
-        StubReadyIndexWhenEmpty(state, MongoDBSearchMode.VectorAnn);
-        return new(
+        ILogger<MongoDBRAGProvider>? logger = null) =>
+        new(
             RAGCollectionProxy.Create(state),
             embeddings ?? new RecordingEmbeddingGenerator(),
             3,
             options ?? new MongoDBRAGProviderOptions { SearchMode = MongoDBSearchMode.VectorAnn },
             logger);
-    }
 
     private static MongoDBRAGProvider CreateFullTextProvider(
         RAGCollectionState state,
         MongoDBRAGProviderOptions? options = null,
-        ILogger<MongoDBRAGProvider>? logger = null)
-    {
-        StubReadyIndexWhenEmpty(state, MongoDBSearchMode.FullText);
-        return new(
+        ILogger<MongoDBRAGProvider>? logger = null) =>
+        new(
             RAGCollectionProxy.Create(state),
             options ?? new MongoDBRAGProviderOptions { SearchMode = MongoDBSearchMode.FullText },
             logger);
-    }
-
-    // The empty-result path reports a missing index clearly (ThrowIfIndexMissingAsync); telemetry tests that
-    // legitimately return no results stub a ready index so the empty outcome is recorded rather than failing.
-    private static void StubReadyIndexWhenEmpty(RAGCollectionState state, MongoDBSearchMode mode)
-    {
-        if (state.Results.Count == 0 && state.SearchIndexes.Count == 0)
-        {
-            state.SearchIndexes.Add(
-                mode == MongoDBSearchMode.FullText
-                    ? RAGIndexFixtures.ValidSearchIndex()
-                    : RAGIndexFixtures.ValidVectorIndex());
-        }
-    }
 
     private static MongoConnectionException OfflineException(string message) =>
         new(

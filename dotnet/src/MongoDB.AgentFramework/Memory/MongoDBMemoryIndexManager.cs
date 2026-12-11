@@ -21,6 +21,12 @@ namespace MongoDB.AgentFramework;
 /// </summary>
 public sealed class MongoDBMemoryIndexManager : IAsyncDisposable
 {
+    /// <summary>
+    /// Test-only seam for the clock that bounds readiness waits; defaults to <see cref="TimeProvider.System"/> and
+    /// is never part of the public construction surface.
+    /// </summary>
+    internal TimeProvider TimeProvider { get; set; } = TimeProvider.System;
+
     private readonly IMongoCollection<BsonDocument> _collection;
     private readonly OwnedResource<IMongoClient>? _client;
     private readonly ILogger<MongoDBMemoryIndexManager> _logger;
@@ -267,8 +273,6 @@ public sealed class MongoDBMemoryIndexManager : IAsyncDisposable
 
     private async Task<MongoDBIndexInfo> CreateIndexCoreAsync(CancellationToken cancellationToken)
     {
-        await MongoDBCollectionProvisioner.EnsureCollectionExistsAsync(
-            _collection, MapCreateException, cancellationToken).ConfigureAwait(false);
         BsonDocument index = await MongoDBSearchIndexes.CreateOnlyAsync(
             _collection.SearchIndexes,
             Definition.IndexName,
@@ -327,8 +331,6 @@ public sealed class MongoDBMemoryIndexManager : IAsyncDisposable
         TimeSpan? pollInterval,
         CancellationToken cancellationToken)
     {
-        await MongoDBCollectionProvisioner.EnsureCollectionExistsAsync(
-            _collection, MapCreateException, cancellationToken).ConfigureAwait(false);
         BsonDocument index = await MongoDBSearchIndexes.EnsureAsync(
             _collection.SearchIndexes,
             Definition.IndexName,
@@ -424,6 +426,7 @@ public sealed class MongoDBMemoryIndexManager : IAsyncDisposable
             timeout ?? TimeSpan.FromSeconds(60),
             pollInterval ?? TimeSpan.FromSeconds(1),
             TimeSpan.FromSeconds(30),
+            TimeProvider,
             cancellationToken);
 
     /// <summary>
